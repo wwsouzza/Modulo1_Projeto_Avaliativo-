@@ -26,10 +26,16 @@ sns.set_theme(style='whitegrid')
 # Definição de constantes (Constante par qualquer sorteio aleatório de dados, garantindo reprodutibilidade)
 RANDOM_STATE = 42
 
+#=============================================================================
 # FASE 1: CARGA E ANÁLISE EXPLORATÓRIA (EDA)
-
+#=============================================================================
 
 # 1.1 Carga Inicial SEM Tratamento (Para diagnosticar falhas estruturais dos CSVs)
+#    Os arquivos brutos foram inspecionados sem tratamento para comprovar três problemas 
+#    estruturais:
+#    (a) rodapé textual ("8969 row(s) affected") no CSV da estação meteorológica;
+#    (b) strings com espaço em branco (' ') mascarando valores ausentes;
+#    (c) exportação em ordem cronológica decrescente (31/10 -> 01/10).
 
 df_diario_teste = pd.read_csv('usina_diario_out2026.csv')
 df_meteo_teste = pd.read_csv('estacao_meteorologica_5min_out2026.csv')
@@ -52,9 +58,12 @@ print("\n=== DIAGNÓSTICO 3: ORDENAÇÃO DECRESCENTE DAS DATAS ===")
 print(f"Usina Diário -> Primeira linha: {df_diario_teste['DATA'].iloc[0]} | Última linha: {df_diario_teste['DATA'].iloc[-1]}")
 print(f"Inversores   -> Primeira linha: {df_inv_teste['DEVICETIME'].iloc[0]} | Última linha: {df_inv_teste['DEVICETIME'].iloc[-1]}")
 
-# ------------------------------------------------------------------------------
+
 # 1.2 Carga Corrigida (Aplicando na_values e skipfooter)
-# ------------------------------------------------------------------------------
+#    - Aplicou-se na_values=[' ', ''] para converter células vazias em NaN nativo.
+#    - Aplicou-se skipfooter=1 com engine='python' na estação para ignorar o log final.
+#    - As tabelas carregadas foram nomeadas com sufixo '_raw' para manter os dados
+#      originais intactos para auditoria "antes vs. depois" na Fase 2.
 na_tokens = [' ', '']
 
 df_diario_raw = pd.read_csv('usina_diario_out2026.csv', na_values=na_tokens)
@@ -66,9 +75,11 @@ print("\n=== CONFIRMAÇÃO APÓS CARGA CORRIGIDA ===")
 print("Última linha de df_meteo_raw agora (sem o rodapé):", df_meteo_raw[['PSKEY', 'DEVICETIME', 'SLOPETRANSIENTIRRADIATION']].tail(1).to_dict('records'))
 print("Células com espaço em branco (' ') restantes em Inversores:", (df_inv_raw == ' ').sum().sum())
 
-# ------------------------------------------------------------------------------
+
 # 1.3 Análise Descritiva e Evidências de Códigos de Erro nos Dados Originais
-# ------------------------------------------------------------------------------
+#    O .describe() e filtros de domínio físico identificaram estouros de registrador 
+#    (2.147.483.647 W e 3.276,7 °C) e picos espúrios de irradiância (> 1.500 W/m²), 
+#    que distorcem médias e desvios padrão e orientam as regras de limpeza da Fase 2.
 tabelas_raw = {
     'Usina Diário': df_diario_raw,
     'Estação Meteorológica (5 min)': df_meteo_raw,
@@ -107,6 +118,9 @@ print(f"\nLeituras com picos espúrios de irradiância (> 1500 W/m²): {len(pico
 print(picos_irrad.head(3).to_string(index=False))
 
 # 1.4 Visualizações Exploratórias (4 gráficos)
+#      Nos boxplots de potência (< 200.000 W) e temperatura (< 150 °C), aplicaram-se
+#      filtros apenas em cópias temporárias de plotagem para impedir que os códigos
+#      de erro de registrador achatassem a escala visual dos equipamentos normais.
 
 fig, axes = plt.subplots(2, 2, figsize=(15, 10))
 
@@ -149,10 +163,12 @@ axes[1, 1].tick_params(axis='x', rotation=45)
 
 plt.tight_layout()
 plt.savefig('eda_fase1.png', dpi=150, bbox_inches='tight')
-plt.show()
+#plt.show()
 
 # 1.5 Visualizações Exploratórias Complementares (Diagnóstico de Operação)
-# ------------------------------------------------------------------------------
+#      No histograma de resistência de isolamento, adotou-se escala logarítmica no
+#      eixo Y (yscale='log') para tornar visíveis as ocorrências raras abaixo do
+#      limite de segurança (20 kΩ) frente ao volume total de 91.626 registros.
 fig, axes = plt.subplots(1, 3, figsize=(18, 5))
 
 # Gráfico 5: Temperatura Interna por Inversor (filtrando código de erro 3276.7)
@@ -190,4 +206,163 @@ axes[2].legend()
 
 plt.tight_layout()
 plt.savefig('eda_fase1_complementar.png', dpi=150, bbox_inches='tight')
-plt.show()
+#plt.show()
+
+# ==============================================================================
+# FASE 2: TRATAMENTO E LIMPEZA DE DADOS (DATA PREP)
+# ==============================================================================
+
+# Cópia dos DataFrames Originais para Tratamento
+df_diario = df_diario_raw.copy()
+df_meteo = df_meteo_raw.copy()
+df_inv = df_inv_raw.copy()
+
+
+# 2.1 Remoção de colunas sem dados, constantes ou sem documentação
+#    Foram descartadas colunas 100% nulas, colunas
+#    constantes (PSID/PSKEY únicos) e colunas zeradas de medidores de fronteira não
+#    instalados. A coluna 'PRADIATIONH' foi removida por não possuir definição no
+#    dicionário oficial do SCADA (redundância inversa do PR), evitando ruído.
+
+cols_remover_diario = [
+    'PSID', 'PSKEY', 'PLANTPOWER', 'INSTALLEDPOWEROFPLANT', 'PRADIATIONH',
+    'INVERTERACPOWERNORMALIZATION', 'INVERTERACPOWER', 'GRIDINJECTIONPOWER',
+    'SELFCONSUMPTIONPOWER', 'TOTALGRIDINJECTION', 'TOTALSELFCONSUMPTION',
+    'DAILYGRIDINJECTION', 'DAILYSELFCONSUMPTION', 'DAILYLOADCONSUMPTION', 'TOTALLOADCONSUMPTION'
+]
+cols_remover_meteo = [
+    'PSID', 'PSKEY', 'UUID', 'DEVICENAME', 'DEVFAULTSTATUS',
+    'COMMUNICATIONDEVSN', 'TOTALHORIZONTALIRRADIATION', 'TOTALSLOPEIRRADIATION'
+]
+cols_remover_inv = [
+    'PSID', 'UUID', 'DEVICENAME', 'DEVFAULTSTATUS', 'DEVSTATUS', 'COMMUNICATIONDEVSN'
+]
+
+df_diario.drop(columns=cols_remover_diario, inplace=True, errors='ignore')
+df_meteo.drop(columns=cols_remover_meteo, inplace=True, errors='ignore')
+df_inv.drop(columns=cols_remover_inv, inplace=True, errors='ignore')
+
+
+# 2.2 Padronização de datas e ordenação ascendente
+#    Transformação das colunas datas de data e hora em objetos de tempos reais
+#    O banco SCADA exportou os registros em ordem decrescente; a ordenação 
+#    ascendente é obrigatória para calcular diferenças temporais e interpolações. 
+
+df_diario['DATA'] = pd.to_datetime(df_diario['DATA'], format='%d/%m/%Y')
+df_diario = df_diario.sort_values('DATA').reset_index(drop=True)
+
+df_meteo['DEVICETIME'] = pd.to_datetime(df_meteo['DEVICETIME'])
+df_meteo = df_meteo.sort_values('DEVICETIME').reset_index(drop=True)
+
+df_inv['DEVICETIME'] = pd.to_datetime(df_inv['DEVICETIME'])
+df_inv = df_inv.sort_values(['PSKEY', 'DEVICETIME']).reset_index(drop=True)
+
+
+# 2.3 Eliminação de duplicatas temporais
+#    Duplicatas exatas (89 na estação e 1.086 nos inversores)
+#    foram removidas mantendo a primeira ocorrência por timestamp.
+
+dup_meteo = df_meteo.duplicated(subset=['DEVICETIME']).sum()
+dup_inv = df_inv.duplicated(subset=['PSKEY', 'DEVICETIME']).sum()
+
+df_meteo = df_meteo.drop_duplicates(subset=['DEVICETIME']).reset_index(drop=True)
+df_inv = df_inv.drop_duplicates(subset=['PSKEY', 'DEVICETIME']).reset_index(drop=True)
+
+assert df_meteo.duplicated(subset=['DEVICETIME']).sum() == 0
+assert df_inv.duplicated(subset=['PSKEY', 'DEVICETIME']).sum() == 0
+print(f"Duplicatas removidas -> Estação: {dup_meteo} | Inversores: {dup_inv}")
+
+
+# 2.4 Tratamento de códigos de erro de hardware, impossibilidades físicas e travamentos
+
+# 1) Estouro de registrador e picos espúrios
+#    Valores de 2.147.483.647 W  e 3.276,7 °C , além de picos espúrios de 
+#    irradiância (> 1.500 W/m², acima da constante solar)
+#    Foram convertidos em NaN para reconstrução posterior. A decisão de negócio   
+df_inv.loc[df_inv['TOTALACTIVEPOWER'] > 150000, 'TOTALACTIVEPOWER'] = np.nan
+df_inv.loc[df_inv['INTERNALAIRTEMPERATURE'] > 150, 'INTERNALAIRTEMPERATURE'] = np.nan
+df_meteo.loc[df_meteo['AMBIENTTEMPERATURE'] > 70, 'AMBIENTTEMPERATURE'] = np.nan
+df_meteo.loc[df_meteo['SLOPETRANSIENTIRRADIATION'] > 1500, 'SLOPETRANSIENTIRRADIATION'] = np.nan
+
+# 2) Ruído (offset) do piranômetro durante a noite (20h às 04h55 -> 0.0 W/m²)
+#    Leituras de irradiância entre 20h e 04h55 foram zeradas (0.0 W/m²) para eliminar
+#    o offset elétrico noturno do piranômetro.
+horas_meteo = df_meteo['DEVICETIME'].dt.hour
+mask_noite = (horas_meteo >= 20) | (horas_meteo < 5)
+df_meteo.loc[mask_noite, ['SLOPETRANSIENTIRRADIATION', 'TRANSIENTHORIZONTALIRRADIATION']] = 0.0
+
+# 3) Detecção de sensores travados na estação meteorológica (>= 6 leituras seguidas idênticas = 30 min)
+#    Sensores travados por >= 30 min (6 leituras idênticas), foram convertidos em NaN 
+#    para reconstrução.
+cols_sensor_meteo = [
+    'SLOPETRANSIENTIRRADIATION', 'TRANSIENTHORIZONTALIRRADIATION',
+    'AMBIENTTEMPERATURE', 'TEMPPVMODULE', 'WINDSPEED'
+]
+for col in cols_sensor_meteo:
+    # Não considera zero noturno de irradiância como travamento
+    blocos = (df_meteo[col] != df_meteo[col].shift()).cumsum()
+    tamanho_bloco = df_meteo.groupby(blocos)[col].transform('count')
+    travado = (tamanho_bloco >= 6) & (df_meteo[col] > 0)
+    df_meteo.loc[travado, col] = np.nan
+
+
+# 2.5 Preenchimento (imputação) de valores ausentes
+
+# A) Estação Meteorológica: interpolação linear para falhas curtas (até 3 intervalos = 15 min)
+#    - Estação Meteorológica: Usou-se interpolação linear com limit=3 (até 15 min) em vez
+#      de média/mediana, pois a mediana mensal da irradiância (10,88 W/m²) é puxada pela
+#      noite e criaria quedas artificiais durante o dia.
+cols_interp_meteo = [
+    'SLOPETRANSIENTIRRADIATION', 'TRANSIENTHORIZONTALIRRADIATION',
+    'AMBIENTTEMPERATURE', 'TEMPPVMODULE', 'WINDSPEED'
+]
+df_meteo[cols_interp_meteo] = df_meteo[cols_interp_meteo].interpolate(method='linear', limit=3)
+
+# Fallbacks físicos para lacunas maiores na estação
+df_meteo['TEMPPVMODULE'] = df_meteo['TEMPPVMODULE'].fillna(df_meteo['AMBIENTTEMPERATURE'])
+df_meteo['WINDSPEED'] = df_meteo['WINDSPEED'].fillna(df_meteo['WINDSPEED'].median())
+df_meteo[cols_interp_meteo] = df_meteo[cols_interp_meteo].bfill().ffill()
+
+# B) Inversores: reconstrução da potência ativa via variação do contador TODAYYIELD (5 min = 1/12 h)
+#    - A potência ativa ausente/corrompida foi reconstruída fisicamente pela
+#      variação do contador acumulado TODAYYIELD (delta_Wh * 12, pois 5 min = 1/12 h),
+#      com fallback em TOTALDCPOWER * 0.98 (eficiência típica) na primeira leitura do dia.
+df_inv['DIA'] = df_inv['DEVICETIME'].dt.date
+delta_wh = df_inv.groupby(['PSKEY', 'DIA'])['TODAYYIELD'].diff()
+potencia_reconstruida = (delta_wh * 12).clip(lower=0, upper=125000)
+
+df_inv['TOTALACTIVEPOWER'] = df_inv['TOTALACTIVEPOWER'].fillna(potencia_reconstruida)
+df_inv['TOTALACTIVEPOWER'] = df_inv['TOTALACTIVEPOWER'].fillna(df_inv['TOTALDCPOWER'] * 0.98)
+
+# C) Demais variáveis contínuas dos inversores: interpolação dentro do mesmo inversor e dia
+#    - Demais variáveis contínuas foram interpoladas dentro do mesmo inversor e dia
+#    (groupby ['PSKEY', 'DIA']) para nunca misturar dias ou equipamentos distintos.
+#    Preservação de outliers físicos reais (Decisão de Negócio):
+#    - Potência travada em 125.000 W foi MANTIDA (clipping nominal real dos inversores).
+#    - Potência limitada a ~60.000 W nos dias 11/10 e 25/10 foi MANTIDA (curtailment).
+#    - Potência igual a 0 W em horário diurno foi MANTIDA, pois representa paradas reais
+#      por falha (superaquecimento/isolamento) que os modelos de ML devem detectar.
+cols_interp_inv = ['INTERNALAIRTEMPERATURE', 'MPPT1VOLTAGE', 'MPPT1CURRENT', 'ARRAYINSULATIONRESISTANCE']
+for col in cols_interp_inv:
+    df_inv[col] = df_inv.groupby(['PSKEY', 'DIA'])[col].transform(
+        lambda s: s.interpolate(method='linear', limit=3).bfill().ffill()
+    )
+
+df_inv.drop(columns=['DIA'], inplace=True)    
+
+
+# 2.6 Verificação final da Fase 2 (Antes vs. Depois)
+
+
+print("\n=== RESUMO PÓS-LIMPEZA (FASE 2) ===")
+print(f"Nulos restantes na Estação Meteorológica: {df_meteo[cols_sensor_meteo].isna().sum().sum()}")
+print(f"Nulos restantes nos Inversores (principais): {df_inv[['TOTALACTIVEPOWER', 'INTERNALAIRTEMPERATURE', 'MPPT1VOLTAGE']].isna().sum().sum()}")
+
+idx_erro = df_inv_raw[df_inv_raw['TOTALACTIVEPOWER'] > 150000].index[0]
+pskey_ex = df_inv_raw.loc[idx_erro, 'PSKEY']
+time_ex = pd.to_datetime(df_inv_raw.loc[idx_erro, 'DEVICETIME'])
+val_depois = df_inv.loc[(df_inv['PSKEY'] == pskey_ex) & (df_inv['DEVICETIME'] == time_ex), 'TOTALACTIVEPOWER'].values[0]
+
+print(f"\nExemplo de reconstrução ({pskey_ex} em {time_ex}):")
+print(f" -> Antes (Cru):    {df_inv_raw.loc[idx_erro, 'TOTALACTIVEPOWER']:,.2f} W")
+print(f" -> Depois (Limpo): {val_depois:,.2f} W")

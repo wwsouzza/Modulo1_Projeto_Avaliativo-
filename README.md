@@ -1,7 +1,9 @@
 # Modulo1_Projeto_Avaliativo-
 Avaliação da produção e Performance de uma Usina Solar Fotovoltaica. O projeto consiste na diagnóstico da performance, um modelo de geração esperada e um detector de baixa performance da usina. 
 
-# Achados da Análise Exploratória (fase/EDA)
+============================================================================================
+# Achados da Análise Exploratória - fase 1 (fase/EDA)
+============================================================================================
 
 1- Diagnóstico inicial na carga dos aarquivos:
 
@@ -95,3 +97,48 @@ DEVSTATUS               float64  91626      100.0
 - Performance Diária da Usina: Mostrou que a eficiência diária da usina costuma ficar estável entre 0,78 e 0,84, mas sofreu duas quedas bruscas abaixo de 0,65 exatamente nos dias 11/10 e 25/10, sinalizando um evento que afetou a usina inteira nessas duas datas.
 
 - Escala Logaritmica da resistência de Isolamento do Arranjo: Usando escala logarítmica para conseguir enxergar eventos raros, o gráfico mostrou que a usina opera normalmente entre 38 kΩ e 59 kΩ, mas revelou um pequeno grupo de leituras abaixo da linha vermelha de segurança (20 k), chegando a 6–8 kΩ), indicando falha de isolamento elétrico.
+
+
+============================================================================================
+# Tratamento e Limpeza de Dados na fase/data-prep
+============================================================================================
+
+Com os problemas mapeados na Fase 1, foi executado um pipeline de limpeza e reconstrução física dos dados, preservando os DataFrames brutos (_raw).
+
+## 2.1 Resumo das Decisões e Ações Executadas
+
+1. Remoção de Colunas Irrelevantes ou Vazias:
+   Foram descartadas colunas 100% nulas (`UUID`, `DEVICENAME`, `DEVFAULTSTATUS`, `DEVSTATUS`, `COMMUNICATIONDEVSN`, `TOTALHORIZONTALIRRADIATION`, `TOTALSLOPEIRRADIATION`), colunas constantes (`PSID`, `PSKEY` único da estação/usina), medidores de fronteira zerados na tabela diária e a coluna `PRADIATIONH` (sem definição no dicionário oficial do SCADA).
+
+2. Padronização Temporal e Remoção de Duplicatas:
+   - Todas as datas e horários foram convertidos para `datetime` e reordenados em **ordem cronológica crescente** (`01/10/2026` a `31/10/2026`), requisito indispensável para cálculos de variação temporal e interpolações.
+   - Foram eliminados registros duplicados exatos por carimbo de tempo: 89 duplicatas na estação meteorológica e 1.086 duplicatas nos inversores e mantidos os primeiros.
+
+3. Tratamento de Códigos de Erro, Ruído Noturno e Sensores Travados:
+   - Estouro de registrador e picos impossíveis:** Leituras de `2.147.483.647 W` em `TOTALACTIVEPOWER` (14 ocorrências), `3.276,7 °C` em `INTERNALAIRTEMPERATURE` (11 ocorrências) e `AMBIENTTEMPERATURE` (6 ocorrências), além de picos espúrios de irradiância `> 1.500 W/m²` (9 ocorrências, até `2.525,69 W/m²`), foram convertidos em `NaN` para posterior reconstrução.
+   - Offset noturno do piranômetro:** Leituras residuais de irradiância entre `20h00` e `04h55` foram zeradas (`0,0 W/m²`) por ausência física de radiação solar.
+   - Sensores travados:** Sequências com 6 ou mais leituras diurnas consecutivas idênticas ($\ge 30$ minutos congelados) na estação meteorológica foram marcadas como `NaN` para reestimativa.
+
+4. Estratégia de Imputação (Preenchimento de Lacunas):
+   - Estação Meteorológica:** Aplicada interpolação linear (`limit=3`, até 15 minutos) para preservar a curva suave da radiação e temperatura ao longo do dia — evitando o uso de média ou mediana, que criariam quedas artificiais durante o horário de sol devido ao peso das leituras noturnas.
+   - Inversores (Reconstrução Física):** As lacunas de `TOTALACTIVEPOWER` (incluindo os erros de `2.147.483.647 W` removidos) foram reconstruídas pela variação do contador acumulado de energia diária (`TODAYYIELD`):
+     $$\text{Potência Reconstruída (W)} = \Delta \text{TODAYYIELD (Wh)} \times 12$$
+     *(onde o fator $12$ converte o intervalo de 5 minutos em $\frac{1}{12}$ de hora, limitado entre `0` e `125.000 W`)*. Para falhas na primeira leitura do dia, adotou-se `TOTALDCPOWER × 0,98`.
+   - Demais grandezas elétricas e térmicas:** Interpoladas linearmente agrupadas por inversor e dia (`['PSKEY', 'DIA']`), impedindo contaminação entre dias ou equipamentos distintos.
+
+5. Preservação de Outliers Operacionais Reais:**
+   * **Clipping (`125.000 W`):** Mantido por representar o teto nominal real dos inversores.
+   * **Curtailment (`~60.000 W` nos dias 11/10 e 25/10):** Mantido por refletir restrição real de injeção na rede.
+   * **Geração zerada (`0 W`) em horário diurno:** Mantida por representar paradas reais por superaquecimento ou falha de isolamento — eventos-alvo para os modelos de diagnóstico e classificação.
+
+## 2.2 Validação Pós-Limpeza (Antes vs. Depois)
+
+| Indicador de Qualidade | Resultado Pós-Limpeza |
+| :--- | :---: |
+| Duplicatas removidas (Estação / Inversores) | 89 / 1.086 |
+| Nulos restantes na Estação Meteorológica | **0** |
+| Nulos restantes nas variáveis principais dos Inversores | **0** |
+| Exemplo de reconstrução (`2093517_1_8_1` em `31/10/2026 07:10`) | `2.147.483.647,00 W` $\rightarrow$ **`18.000,00 W`** |
+
+
+
