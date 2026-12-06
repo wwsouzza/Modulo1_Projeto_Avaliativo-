@@ -100,8 +100,9 @@ DEVSTATUS               float64  91626      100.0
 
 
 ============================================================================================
-# Tratamento e Limpeza de Dados na fase/data-prep
+# Tratamento e Limpeza dos dados - fase2 (fase/data-prep)
 ============================================================================================
+
 
 Com os problemas mapeados na Fase 1, foi executado um pipeline de limpeza e reconstrução física dos dados, preservando os DataFrames brutos (_raw).
 
@@ -140,5 +141,60 @@ Com os problemas mapeados na Fase 1, foi executado um pipeline de limpeza e reco
 | Nulos restantes nas variáveis principais dos Inversores | **0** |
 | Exemplo de reconstrução (`2093517_1_8_1` em `31/10/2026 07:10`) | `2.147.483.647,00 W` $\rightarrow$ **`18.000,00 W`** |
 
+
+============================================================================================
+# Tratamento e Limpeza dos dados - fase3 (fase/data-prep)
+============================================================================================
+
+## 3.1 Resumo das Decisões e Ações Executadas
+
+# 1- Junção Temporal entre Inversores e Estação Meteorológica:
+
+- Foi realizado um inner join pela chave exata DEVICETIME, pois o cálculo de eficiência e Performance Ratio exige medições simultâneas de potência elétrica do inversor e irradiância solar no mesmo instante.
+
+- Das 90.540 leituras dos inversores, 90.300 encontraram correspondência exata na estação meteorológica; as 240 leituras restantes (de 11 inversores em ~22 timestamps) ficaram sem par devido a breves falhas de comunicação/registro do datalogger da estação e foram descartadas para evitar imputação artificial de radiação.
+
+# 2- Construção das Colunas Obrigatórias (Seção 4.4) e Proteção Numérica:
+
+- Antes do cálculo de razões, valores ausentes foram tratados e denominadores protegidos contra divisão por zero, garantindo ausência absoluta de NaN e Inf na janela operacional:
+
+ - `hora_decimal` (h): Representação contínua do horário ($\text{hora} + \frac{\text{minuto}}{60}$) extraída de DEVICETIME para capturar o perfil diário de geração.
+
+- `potencia_instalada_kwp` (kWp): Estimada individualmente por inversor (PSKEY) pela mediana de DAILYYIELDTHEORETICAL / SLOPEDAILYIRRADIATION apenas nas leituras com SLOPEDAILYIRRADIATION > 500 Wh/m² (evitando distorções de baixa radiação no início do dia), com fallback pela mediana geral da usina caso algum equipamento não atinja o limiar.
+
+- `potencia_ativa_kw` (kW): Conversão direta de TOTALACTIVEPOWER de Watts para quilowatts (TOTALACTIVEPOWER / 1000), com nulos e eventuais ruídos negativos noturnos zerados via .clip(lower=0)
+
+- `pr_intervalo` (0 a 1,2): Razão entre potência ativa e potência teórica (potencia_ativa_kw / (potencia_instalada_kwp * SLOPETRANSIENTIRRADIATION / 1000)), calculada exclusivamente quando SLOPETRANSIENTIRRADIATION >= 200 W/m² para eliminar instabilidade numérica do amanhecer/entardecer e período noturno.
+
+# 3- Atributos Estruturais e Físicos Auxiliares:
+
+- `Identificação física`: Decomposição da chave PSKEY para extrair CAIXA, ENDERECO e criar o identificador legível INV_ID, além da extração da data calendário (DATA).
+
+- `Indicadores térmicos e de conversão`: Criação de DELTA_TEMP_MODULO (TEMPPVMODULE - AMBIENTTEMPERATURE) para monitorar perda térmica das células e EFICIENCIA_INV (potencia_ativa_kw / p_dc_kw, limitada entre 0 e 1 para potência CC > 0,1 kW) para avaliar o rendimento da etapa de inversão.
+
+# 4- Definição da Variável Alvo (baixa_performance) e Diagnóstico de Desbalanceamento:
+
+- Dentro do recorte operacional válido (df_valido, com SLOPETRANSIENTIRRADIATION >= 200 W/m²), a variável alvo binária foi definida como 1 quando pr_intervalo < 0.70 e 0 caso contrário (leituras noturnas no df_merged completo receberam 0).
+
+- Foi gerado o gráfico de barras fase3_alvo_desbalanceamento.png evidenciando a proporção entre operação normal e anomalias, o que fundamenta tecnicamente o uso de SMOTE e métricas sensíveis à classe minoritária na etapa de modelagem.
+
+# 5- Validação Cruzada contra o SCADA (Energia e PR Diário):
+
+# A energia diária oficial registrada pelo SCADA (df_diario) foi confrontada com dois métodos independentes reconstruídos a partir da base de 5 minutos:
+
+-Método (a) — Contador acumulado: Soma diária do valor máximo de TODAYYIELD por inversor (Wh para kWh).
+
+-Método (b) — Integração de potência: Soma diária de potencia_ativa_kw * (5 / 60).
+
+# Também foi calculado o Performance Ratio diário da usina inteira (PR_CALCULADO, usando ENERGIA_B_POTENCIA_KWH / (potencia_total_usina_kwp * HSP_POA_KWH_M2)) para auditar a aderência frente ao indicador oficial PLANTPR.
+
+## 3.2 Validação Pós-Integração e Consistência SCADA
+- Indicador de Qualidade e Consistência:	Resultado Pós-Integração
+- Leituras sincronizadas (inner join em DEVICETIME):	90.300 (de 90.540 dos inversores)
+- Leituras órfãs descartadas (falha de datalogger da estação):	240 (~22 timestamps)
+- Nulos ou infinitos (NaN / Inf) na janela válida (df_valido): 	0 (validado via assert)
+- Artefato visual de desbalanceamento gerado:	fase3_alvo_desbalanceamento.png
+- Auditoria diária contra o SCADA (df_val_scada):	Energia (Métodos A e B) e PR_CALCULADO
+   vs. PLANTPR
 
 

@@ -366,3 +366,193 @@ val_depois = df_inv.loc[(df_inv['PSKEY'] == pskey_ex) & (df_inv['DEVICETIME'] ==
 print(f"\nExemplo de reconstrução ({pskey_ex} em {time_ex}):")
 print(f" -> Antes (Cru):    {df_inv_raw.loc[idx_erro, 'TOTALACTIVEPOWER']:,.2f} W")
 print(f" -> Depois (Limpo): {val_depois:,.2f} W")
+
+
+# ==============================================================================
+# FASE 3: INTEGRAÇÃO E FEATURE ENGINEERING
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 3.1 Junção (Merge) entre Inversores e Estação Meteorológica
+# ------------------------------------------------------------------------------
+#    Junção Temporal (Etapa 3.1): Optou-se por 'inner join' em 'DEVICETIME' porque
+#    todos os indicadores de desempenho dependem simultaneamente da geração elétrica
+#    do inversor e da irradiância solar medida pela estação no mesmo instante.
+#    Das 90.540 leituras dos inversores, 90.300 encontraram correspondência exata;
+#    240 leituras (de 11 inversores em ~22 timestamps) ficaram sem par devido a
+#    breves falhas de comunicação/registro do datalogger da estação meteorológica.
+
+timestamps_inv = set(df_inv['DEVICETIME'])
+timestamps_meteo = set(df_meteo['DEVICETIME'])
+timestamps_sem_par = timestamps_inv - timestamps_meteo
+
+df_merged = pd.merge(df_inv, df_meteo, on='DEVICETIME', how='inner')
+leituras_orfas_inv = len(df_inv) - len(df_merged)
+
+print("=== 3.1 JUNÇÃO DE TABELAS (INVERSORES + ESTAÇÃO) ===")
+print(f"Leituras nos Inversores: {len(df_inv)} | Estação Meteorológica: {len(df_meteo)}")
+print(f"Leituras combinadas (inner join): {len(df_merged)}")
+print(f"Leituras de inversores sem correspondência na estação: {leituras_orfas_inv} ({len(timestamps_sem_par)} timestamps ausentes na estação)")
+
+# ------------------------------------------------------------------------------
+# 3.2 Colunas Calculadas Obrigatórias e Atributos Auxiliares
+# ------------------------------------------------------------------------------
+# 2. Colunas Calculadas Obrigatórias:
+#    - Antes do cálculo de 'pr_intervalo', tratamos nulos e protegemos os
+#      denominadores contra divisão por zero, garantindo ausência de NaN e Inf.
+#    - 'potencia_instalada_kwp': Estimada individualmente por inversor (PSKEY)
+#      pela mediana da razão DAILYYIELDTHEORETICAL / SLOPEDAILYIRRADIATION nas
+#      leituras com SLOPEDAILYIRRADIATION > 500 (evitando distorção de baixa radiação).
+#    - 'potencia_ativa_kw': Conversão direta de TOTALACTIVEPOWER (W -> kW).
+#    - 'pr_intervalo': Calculado exclusivamente quando SLOPETRANSIENTIRRADIATION >= 200 W/m²
+#      para eliminar ruído numérico de amanhecer/entardecer e período noturno.
+#    - 'hora_decimal': Representação contínua do horário (hora + minuto / 60).
+#    - Variáveis auxiliares físicas e estruturais: DELTA_TEMP_MODULO, EFICIENCIA_INV,
+#      CAIXA, ENDERECO e INV_ID.
+
+# Identificação estrutural e temporal
+partes_pskey = df_merged['PSKEY'].str.split('_', expand=True)
+df_merged['CAIXA'] = partes_pskey[2].astype(int)
+df_merged['ENDERECO'] = partes_pskey[3].astype(int)
+df_merged['INV_ID'] = df_merged['CAIXA'].astype(str) + '_' + df_merged['ENDERECO'].astype(str)
+df_merged['DATA'] = pd.to_datetime(df_merged['DEVICETIME'].dt.date)
+
+# 1) hora_decimal (h): hora + minuto / 60, a partir de DEVICETIME
+df_merged['hora_decimal'] = df_merged['DEVICETIME'].dt.hour + df_merged['DEVICETIME'].dt.minute / 60.0
+
+# 2) potencia_instalada_kwp (kWp): mediana de DAILYYIELDTHEORETICAL / SLOPEDAILYIRRADIATION
+#    por inversor (PSKEY), considerando leituras com SLOPEDAILYIRRADIATION > 500
+mask_pot_inst = (
+    (df_merged['SLOPEDAILYIRRADIATION'] > 500) &
+    (df_merged['DAILYYIELDTHEORETICAL'].notna()) &
+    (df_merged['SLOPEDAILYIRRADIATION'].notna())
+)
+df_pot_temp = df_merged.loc[mask_pot_inst, ['PSKEY', 'DAILYYIELDTHEORETICAL', 'SLOPEDAILYIRRADIATION']].copy()
+df_pot_temp['pot_calc'] = df_pot_temp['DAILYYIELDTHEORETICAL'] / df_pot_temp['SLOPEDAILYIRRADIATION']
+mapa_potencia_kwp = df_pot_temp.groupby('PSKEY')['pot_calc'].median()
+
+df_merged['potencia_instalada_kwp'] = df_merged['PSKEY'].map(mapa_potencia_kwp)
+# Fallback de segurança caso algum inversor não tenha atingido SLOPEDAILYIRRADIATION > 500
+df_merged['potencia_instalada_kwp'] = df_merged['potencia_instalada_kwp'].fillna(df_merged['potencia_instalada_kwp'].median())
+
+print("\nPotência instalada estimada por inversor (potencia_instalada_kwp):")
+print(mapa_potencia_kwp.round(2).to_string())
+
+# 3) potencia_ativa_kw (kW): TOTALACTIVEPOWER / 1000 (protegida contra nulos)
+df_merged['potencia_ativa_kw'] = df_merged['TOTALACTIVEPOWER'].fillna(0).clip(lower=0) / 1000.0
+
+# 4) pr_intervalo (0 a 1): somente quando SLOPETRANSIENTIRRADIATION >= 200 W/m²
+irrad_poa = df_merged['SLOPETRANSIENTIRRADIATION'].fillna(0).clip(lower=0)
+pot_teorica_kw = df_merged['potencia_instalada_kwp'] * (irrad_poa / 1000.0)
+
+df_merged['pr_intervalo'] = np.where(
+    (irrad_poa >= 200) & (pot_teorica_kw > 0),
+    (df_merged['potencia_ativa_kw'] / pot_teorica_kw).clip(0, 1.2),
+    np.nan
+)
+
+# Atributos físicos auxiliares para diagnóstico e modelagem
+df_merged['DELTA_TEMP_MODULO'] = df_merged['TEMPPVMODULE'] - df_merged['AMBIENTTEMPERATURE']
+p_dc_kw = df_merged['TOTALDCPOWER'].fillna(0).clip(lower=0) / 1000.0
+df_merged['EFICIENCIA_INV'] = np.where(p_dc_kw > 0.1, (df_merged['potencia_ativa_kw'] / p_dc_kw).clip(0, 1.0), 0.0)
+
+# Garantia de ausência de valores infinitos (inf) nas colunas calculadas
+cols_obrigatorias = ['potencia_instalada_kwp', 'potencia_ativa_kw', 'pr_intervalo', 'hora_decimal']
+assert not np.isinf(df_merged[cols_obrigatorias].fillna(0)).any().any(), "Erro: valores infinitos detectados!"
+
+# Recorte operacional válido para PR e classificação (SLOPETRANSIENTIRRADIATION >= 200 W/m²)
+df_valido = df_merged[df_merged['SLOPETRANSIENTIRRADIATION'] >= 200].copy().reset_index(drop=True)
+assert not df_valido[cols_obrigatorias].isna().any().any(), "Erro: nulos na janela válida!"
+
+# ------------------------------------------------------------------------------
+# 3.3 Variável Alvo 'baixa_performance' e Gráfico de Desbalanceamento
+# ------------------------------------------------------------------------------
+#    Variável Alvo 'baixa_performance' e Desbalanceamento:
+#    - Definida na janela válida (SLOPETRANSIENTIRRADIATION >= 200 W/m²) como 1
+#      quando pr_intervalo < 0.70 e 0 caso contrário. O gráfico de barras evidencia
+#      o desbalanceamento das classes, fundamentando o uso de SMOTE na Fase 6.
+
+# 5) baixa_performance (0 ou 1): 1 se pr_intervalo < 0.70; 0 caso contrário
+df_valido['baixa_performance'] = np.where(df_valido['pr_intervalo'] < 0.70, 1, 0)
+df_merged['baixa_performance'] = np.where(
+    (df_merged['SLOPETRANSIENTIRRADIATION'] >= 200) & (df_merged['pr_intervalo'] < 0.70),
+    1,
+    0
+)
+
+contagem_alvo = df_valido['baixa_performance'].value_counts().sort_index()
+pct_alvo = df_valido['baixa_performance'].value_counts(normalize=True).sort_index() * 100
+
+print("\n=== 3.3 DISTRIBUIÇÃO DO ALVO (baixa_performance | Irrad >= 200 W/m²) ===")
+print(f"Classe 0 (Operação Normal):    {contagem_alvo[0]} registros ({pct_alvo[0]:.2f}%)")
+print(f"Classe 1 (Baixa Performance):  {contagem_alvo[1]} registros ({pct_alvo[1]:.2f}%)")
+
+plt.figure(figsize=(8, 5))
+ax = sns.barplot(
+    x=['0 - Operação Normal', '1 - Baixa Performance'],
+    y=contagem_alvo.values,
+    palette=['#2b7bba', '#d95f02']
+)
+for i, (qtd, pct) in enumerate(zip(contagem_alvo.values, pct_alvo.values)):
+    ax.text(i, qtd + (contagem_alvo.max() * 0.02), f"{qtd:,}\n({pct:.2f}%)", ha='center', fontweight='bold')
+
+ax.set_title('Distribuição da Variável Alvo (baixa_performance) - Irradiância >= 200 W/m²')
+ax.set_ylabel('Quantidade de Leituras (5 min)')
+ax.set_ylim(0, contagem_alvo.max() * 1.18)
+plt.tight_layout()
+plt.savefig('fase3_alvo_desbalanceamento.png', dpi=150, bbox_inches='tight')
+# plt.show()
+
+# ------------------------------------------------------------------------------
+# 3.4 Validação Cruzada contra o SCADA (Energia Diária e PR Diário)
+# ------------------------------------------------------------------------------
+#    Validação Cruzada contra o SCADA:
+#    - Energia diária calculada por (a) contador TODAYYIELD e (b) integração
+#      potencia_ativa_kw * (5/60) h, confrontadas com a energia oficial diária do
+#      SCADA, além da comparação entre o PR diário calculado e PLANTPR.
+
+# Método (a): Energia diária pelo contador acumulado TODAYYIELD (Wh -> kWh)
+energia_metodo_a = (
+    df_merged.groupby(['DATA', 'PSKEY'])['TODAYYIELD'].max()
+    .groupby('DATA').sum() / 1000.0
+).reset_index(name='ENERGIA_A_TODAYYIELD_KWH')
+
+# Método (b): Energia diária somando potencia_ativa_kw * (5/60) h
+df_merged['ENERGIA_INTERVALO_KWH'] = df_merged['potencia_ativa_kw'] * (5.0 / 60.0)
+energia_metodo_b = (
+    df_merged.groupby('DATA')['ENERGIA_INTERVALO_KWH'].sum()
+    .reset_index(name='ENERGIA_B_POTENCIA_KWH')
+)
+
+# Potência instalada total da usina (soma das potências individuais estimadas em kWp)
+potencia_total_usina_kwp = mapa_potencia_kwp.sum()
+irrad_diaria_kwh_m2 = (
+    df_meteo.assign(DATA=pd.to_datetime(df_meteo['DEVICETIME'].dt.date))
+    .groupby('DATA')['SLOPETRANSIENTIRRADIATION']
+    .apply(lambda s: (s * (5.0 / 60.0)).sum() / 1000.0)
+    .reset_index(name='HSP_POA_KWH_M2')
+)
+
+# Identifica automaticamente a coluna de energia diária em df_diario
+col_energia_scada = [c for c in df_diario.columns if ('YIELD' in c or 'ENERGY' in c) and 'TOTAL' not in c][0]
+
+df_val_scada = (
+    df_diario[['DATA', col_energia_scada, 'PLANTPR']]
+    .merge(energia_metodo_a, on='DATA', how='inner')
+    .merge(energia_metodo_b, on='DATA', how='inner')
+    .merge(irrad_diaria_kwh_m2, on='DATA', how='inner')
+)
+
+df_val_scada['PR_CALCULADO'] = df_val_scada['ENERGIA_B_POTENCIA_KWH'] / (potencia_total_usina_kwp * df_val_scada['HSP_POA_KWH_M2'])
+df_val_scada['DIF_A_VS_SCADA_PCT'] = (df_val_scada['ENERGIA_A_TODAYYIELD_KWH'] - df_val_scada[col_energia_scada]) / df_val_scada[col_energia_scada] * 100
+df_val_scada['DIF_B_VS_SCADA_PCT'] = (df_val_scada['ENERGIA_B_POTENCIA_KWH'] - df_val_scada[col_energia_scada]) / df_val_scada[col_energia_scada] * 100
+df_val_scada['DIF_PR_ABS'] = df_val_scada['PR_CALCULADO'] - df_val_scada['PLANTPR']
+
+print("\n=== 3.4 VALIDAÇÃO CRUZADA CONTRA O SCADA (ENERGIA E PR DIÁRIO) ===")
+print(f"Potência instalada total estimada da usina: {potencia_total_usina_kwp:.2f} kWp")
+print(f"Coluna de energia do SCADA comparada: '{col_energia_scada}'")
+print(f"Erro médio absoluto - Método (a) TODAYYIELD vs {col_energia_scada}: {df_val_scada['DIF_A_VS_SCADA_PCT'].abs().mean():.2f}%")
+print(f"Erro médio absoluto - Método (b) Potência*5min vs {col_energia_scada}: {df_val_scada['DIF_B_VS_SCADA_PCT'].abs().mean():.2f}%")
+print(f"Diferença média absoluta - PR Calculado vs PLANTPR (SCADA): {df_val_scada['DIF_PR_ABS'].abs().mean():.4f}")
+print("\nAmostra dos 5 primeiros dias da validação SCADA:")
+print(df_val_scada[['DATA', col_energia_scada, 'ENERGIA_A_TODAYYIELD_KWH', 'ENERGIA_B_POTENCIA_KWH', 'PLANTPR', 'PR_CALCULADO']].head().to_string(index=False))
