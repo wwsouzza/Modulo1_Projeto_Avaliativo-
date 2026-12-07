@@ -243,3 +243,16 @@ Com a base integrada e validada da Fase 3 (`df_integrado`, `df_sol` e `df_diario
    - **`hora_decimal` × `AMBIENTTEMPERATURE` (`r = +0,49`) — Marcador Cronológico:** O horário apenas acompanha o ciclo diário de aquecimento térmico acumulado, sem exercer efeito físico direto sobre o ar.
 
 
+## 5.2 Conclusões da Fase 5
+
+1. **Capacidade Preditiva e Controle de Superajuste (*Overfitting*):**
+   - A geração elétrica em regime saudável é explicada com altíssima precisão pelas variáveis meteorológicas e pela potência nominal instalada (`R² = 1,00` arredondado em teste).
+   - A comparação entre treino e teste comprovou que árvores muito rasas sofrem *underfitting* (`max_depth=4`, `rmse_teste = 5,05 kW`), enquanto profundidades maiores (`16` e `None`) reduzem apenas o erro de treino sem melhorar o teste. O **`DecisionTreeRegressor(max_depth=12)`** atingiu o menor erro de generalização (`mae_teste = 0,88 kW` e `rmse_teste = 1,59 kW`), superando também o melhor KNN (`K=3`, `rmse_teste = 2,00 kW`).
+
+2. **Concentração das Perdas e Perfis Distintos de Falha:**
+   - Em outubro de 2026, a usina deixou de gerar **13.202,58 kWh**, representando uma perda financeira total de **R$ 6.601,29**.
+   - Quase metade de todo o prejuízo (**48,2%**, ou **R$ 3.184,35**) concentra-se em apenas três inversores com comportamentos distintos: **`2093517_1_9_3`** (maior perda financeira com **2.974,41 kWh / R$ 1.487,20** em apenas 358 intervalos, indicando desligamentos ou falhas severas sob sol forte), **`2093517_1_4_2`** (**2.413,11 kWh / R$ 1.206,56** diluídos em 1.849 intervalos, indicando degradação crônica contínua) e **`2093517_1_7_3`** (**981,18 kWh / R$ 490,59** em 637 intervalos).
+
+3. **Insumo Direto para a Matriz de Custos da Fase 7:**
+   - Cada intervalo anômalo representa uma perda média de **2,978 kWh**, estabelecendo um custo médio empírico de **R$ 1,49 por Falso Negativo (`custo_medio_fn`)** para fundamentar a avaliação econômica dos classificadores.
+   

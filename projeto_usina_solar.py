@@ -13,6 +13,7 @@ from sklearn.tree import DecisionTreeRegressor, DecisionTreeClassifier
 from sklearn.metrics import (mean_absolute_error, root_mean_squared_error, r2_score,
 classification_report, confusion_matrix, f1_score, precision_score, recall_score)
 from imblearn.over_sampling import SMOTE
+from sklearn.pipeline import make_pipeline
 
 # Configuração de parâmetros para visualização completo do describe
 pd.set_option('display.max_columns', None)
@@ -721,3 +722,112 @@ figura.savefig('fase4_pr_todos_20_cores.png', dpi=150)
 abaixo_070 = dia_escolhido[dia_escolhido['pr_intervalo'] < 0.70]['INV_CURTO'].value_counts()
 print("Inversores com PR < 0.70 no dia 26/10:\n", abaixo_070)
 
+
+# ==============================================================================
+# FASE 5: REGRESSÃO — MODELO DE GERAÇÃO ESPERADA
+# ==============================================================================
+# * **Treinamento estrito em intervalos saudáveis (`baixa_performance == 0`):** Filtragem 
+# de `df_sol` (irradiância >= 200 W/m²) apenas para operação normal. Esse recorte garante 
+# que o regressor aprenda a curva física ideal de geração da usina sem ser contaminado por 
+# falhas, cortes de rede (*curtailment*) ou paradas.
+# * **Seleção exclusiva de preditoras climáticas, temporais e nominais (`colunas_clima`):
+# ** Uso de irradiâncias, temperaturas, vento, `hora_decimal` e `potencia_instalada_kwp` 
+# para prever `potencia_ativa_kw`. As saídas elétricas do inversor (correntes, tensão, 
+# potência DC e contadores) ficam de fora por refletirem diretamente o estado de falha do 
+# equipamento, o que causaria vazamento de informação (*data leakage*) e mascararia a perda 
+# real.
+# * **Divisão treino/teste (80/20) sem `stratify` e uso de `make_pipeline` no 
+# KNN:** Separação reprodutível (`random_state=42`) com `test_size=0.20` 
+# (sem estratificação por ser alvo numérico contínuo) e encapsulamento do 
+# `StandardScaler()` dentro de `make_pipeline` exclusivamente para o `KNeighborsRegressor`, 
+# evitando vazamento de escala do conjunto de teste.
+
+# 5.1 Filtro estrito: intervalos diurnos (>= 200 W/m²) saudáveis (baixa_performance == 0)
+usina_saudavel = df_sol[df_sol['baixa_performance'] == 0].copy()
+
+colunas_clima = [
+    'SLOPETRANSIENTIRRADIATION', 'TRANSIENTHORIZONTALIRRADIATION',
+    'AMBIENTTEMPERATURE', 'TEMPPVMODULE', 'WINDSPEED',
+    'hora_decimal', 'potencia_instalada_kwp'
+]
+alvo_potencia = 'potencia_ativa_kw'
+
+clima_treino, clima_teste, potencia_treino, potencia_teste = train_test_split(
+    usina_saudavel[colunas_clima], usina_saudavel[alvo_potencia],
+    test_size=0.20, random_state=42
+)
+# ## 5.2 Otimização de Hiperparâmetros (`KNeighborsRegressor` vs. `DecisionTreeRegressor`)
+#
+## * **Função padronizada de avaliação (`medir_regressor`):** Ajuste de cada candidato 
+# apenas em `clima_treino` e cálculo conjunto de `MAE`, `RMSE` e `R²` em treino e teste 
+# para diagnosticar *underfitting* e superajuste (*overfitting*).
+# * **Varredura de vizinhos (`n_neighbors`) e profundidade (`max_depth`):** Teste de 
+# 5 valores para o KNN (`1, 3, 9, 15, 25`) e 5 cenários para a Árvore (`4, 8, 12, 16, None`) 
+# para identificar o ponto de equilíbrio antes da escolha final.
+
+def medir_regressor(nome, modelo):
+    modelo.fit(clima_treino, potencia_treino)
+    previsto_treino = modelo.predict(clima_treino)
+    previsto_teste = modelo.predict(clima_teste)
+    return {
+        'modelo': nome,
+        'mae_treino': mean_absolute_error(potencia_treino, previsto_treino),
+        'mae_teste': mean_absolute_error(potencia_teste, previsto_teste),
+        'rmse_treino': root_mean_squared_error(potencia_treino, previsto_treino),
+        'rmse_teste': root_mean_squared_error(potencia_teste, previsto_teste),
+        'r2_treino': r2_score(potencia_treino, previsto_treino),
+        'r2_teste': r2_score(potencia_teste, previsto_teste)
+    }
+
+linhas_regressao = []
+for quantidade_vizinhos in [1, 3, 9, 15, 25]:
+    linhas_regressao.append(medir_regressor(
+        f'knn K={quantidade_vizinhos}',
+        make_pipeline(StandardScaler(), KNeighborsRegressor(n_neighbors=quantidade_vizinhos, n_jobs=-1))
+    ))
+
+for profundidade in [4, 8, 12, 16, None]:
+    linhas_regressao.append(medir_regressor(
+        f'arvore max_depth={profundidade}',
+        DecisionTreeRegressor(max_depth=profundidade, random_state=42)
+    ))
+
+tabela_regressao = pd.DataFrame(linhas_regressao)
+print("\nResultados Comparativos de Regressão:")
+print(tabela_regressao.round(4).to_string(index=False))
+
+# ## 5.3 Estimativa de Energia Perdida e Impacto Financeiro (`baixa_performance == 1`)
+# * **Modelo campeão (`DecisionTreeRegressor(max_depth=12)`):** Escolha do regressor com 
+# melhor equilíbrio entre viés e variância no teste para estimar a `potencia_esperada_kw` 
+# nos intervalos anômalos (`baixa_performance == 1`).
+# * **Piso zero na perda (`clip(lower=0)`):** Garantia de que ruídos positivos de previsão 
+# não gerem perdas negativas artificiais.
+# * **Integração energética (`5/60 h`) e valoração financeira (`R$ 0,50/kWh`):** Cálculo da 
+# energia perdida por inversor (`perdas_por_inversor`), total mensal em `kWh` e `R$`, e 
+# custo médio por Falso Negativo (`custo_medio_fn`) para a Fase 7.
+
+regressor_escolhido = DecisionTreeRegressor(max_depth=12, random_state=42).fit(clima_treino, potencia_treino)
+
+intervalos_baixa_perf = df_sol[df_sol['baixa_performance'] == 1].copy()
+intervalos_baixa_perf['potencia_esperada_kw'] = regressor_escolhido.predict(intervalos_baixa_perf[colunas_clima])
+intervalos_baixa_perf['potencia_perdida_kw'] = (
+    intervalos_baixa_perf['potencia_esperada_kw'] - intervalos_baixa_perf['potencia_ativa_kw']
+).clip(lower=0)
+intervalos_baixa_perf['energia_perdida_kwh'] = intervalos_baixa_perf['potencia_perdida_kw'] * (5.0 / 60.0)
+intervalos_baixa_perf['perda_reais'] = intervalos_baixa_perf['energia_perdida_kwh'] * 0.50
+
+perdas_por_inversor = intervalos_baixa_perf.groupby('PSKEY').agg(
+    intervalos_baixa_perf=('baixa_performance', 'count'),
+    energia_perdida_kwh=('energia_perdida_kwh', 'sum'),
+    prejuizo_reais=('perda_reais', 'sum')
+).sort_values('energia_perdida_kwh', ascending=False)
+
+total_kwh_perdido = perdas_por_inversor['energia_perdida_kwh'].sum()
+total_reais_perdido = perdas_por_inversor['prejuizo_reais'].sum()
+energia_perdida_media_intervalo = intervalos_baixa_perf['energia_perdida_kwh'].mean()
+custo_medio_fn = energia_perdida_media_intervalo * 0.50
+
+print("\nEnergia e Receita Perdidas por Inversor (Outubro/2026):")
+print(perdas_por_inversor.round(2).to_string())
+print(f"\nTOTAL PERDIDO NO MÊS: {total_kwh_perdido:,.2f} kWh | R$ {total_reais_perdido:,.2f}")
+print(f"Energia perdida média por intervalo anômalo: {energia_perdida_media_intervalo:.3f} kWh -> Custo médio FN: R$ {custo_medio_fn:.2f}")
