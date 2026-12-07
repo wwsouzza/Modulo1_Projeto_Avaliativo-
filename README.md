@@ -255,4 +255,5 @@ Com a base integrada e validada da Fase 3 (`df_integrado`, `df_sol` e `df_diario
 
 3. **Insumo Direto para a Matriz de Custos da Fase 7:**
    - Cada intervalo anômalo representa uma perda média de **2,978 kWh**, estabelecendo um custo médio empírico de **R$ 1,49 por Falso Negativo (`custo_medio_fn`)** para fundamentar a avaliação econômica dos classificadores.
+
    
