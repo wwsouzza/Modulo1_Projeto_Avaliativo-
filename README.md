@@ -143,7 +143,7 @@ Com os problemas mapeados na Fase 1, foi executado um pipeline de limpeza e reco
 
 
 ============================================================================================
-# Tratamento e Limpeza dos dados - fase3 (fase/data-prep)
+# Integração e Feature Engineering - fase3 (fase/eng)
 ============================================================================================
 
 ## 3.1 Resumo das Decisões e Ações Executadas
@@ -196,5 +196,50 @@ Com os problemas mapeados na Fase 1, foi executado um pipeline de limpeza e reco
 - Artefato visual de desbalanceamento gerado:	fase3_alvo_desbalanceamento.png
 - Auditoria diária contra o SCADA (df_val_scada):	Energia (Métodos A e B) e PR_CALCULADO
    vs. PLANTPR
+
+============================================================================================
+# Correlação Clima x Geração e Análise de Performance - fase4 (fase/analise-diagnose)
+============================================================================================
+######
+Com a base integrada e validada da Fase 3 (`df_integrado`, `df_sol` e `df_diario`), foi executada a análise de correlação entre clima e geração, o diagnóstico visual dos regimes operacionais e o ranqueamento de desempenho dos 20 inversores ao longo de outubro de 2026.
+
+## 4.1 Resumo das Decisões Executadas
+
+1. **Recorte Operacional e Integração de Métricas:**
+   - As análises de correlação, dispersão e PR médio por inversor foram restritas ao período diurno (`df_sol`, com irradiância `>= 200 W/m²`) para evitar distorções causadas por leituras noturnas zeradas, enquanto o cálculo de energia mensal (`energia_mes_kwh`) utilizou a base completa (`df_integrado`) para contabilizar toda a geração do mês.
+
+2. **Matriz de Correlação de Pearson (12 Variáveis):**
+   - Foram selecionadas variáveis climáticas, elétricas e temporais em `df_sol` para mapear os direcionadores da potência ativa e identificar colinearidades fortes (como irradiância inclinada vs. horizontal) antes da etapa de modelagem.
+
+3. **Diagnóstico Visual de Regimes Operacionais (Dispersão POA × Potência):**
+   - Foi utilizada uma amostra aleatória reprodutível de **15.000 leituras** (`random_state=42`) com transparência (`alpha=0.4`) e diferenciação por cor (`baixa_performance`) para evitar *overplotting* e separar visualmente operação normal, *clipping*, *curtailment* e falhas.
+
+4. **Análise Agregada Diária (`df_diario`) e Mapa de Calor (`20 × 31`):**
+   - No gráfico diário de energia (MWh) vs. irradiação, foram rotulados automaticamente em vermelho apenas os dias com `PLANTPR < 0.72`.
+   - No mapa de calor de PR diário por inversor, adotou-se a escala divergente `RdYlGn` (`0.45` a `0.86`) para separar eventos sistêmicos da usina de falhas individuais por inversor.
+
+5. **Ranking Consolidado dos Inversores:**
+   - Os 20 inversores foram ordenados por `pr_mensal` crescente, consolidando energia total mensal (`kWh`), produtividade específica (`kWh/kWp`) e disponibilidade operacional diurna (`TOTALACTIVEPOWER > 0` em `df_sol`).
+
+
+
+
+## 4.2 Conclusões da Fase 4
+
+1. **Principais Direcionadores da Geração e Multicolinearidade:**
+   - A irradiância no plano inclinado (`SLOPETRANSIENTIRRADIATION`, `r = +0,91`) e a corrente CC (`MPPT1CURRENT`, `r = +1,00`) são as variáveis mais fortemente associadas à potência ativa gerada.
+   - As medições de irradiância inclinada e horizontal apresentam correlação perfeita (`r = +1,00`), indicando redundância informacional (multicolinearidade) a ser considerada na seleção de atributos dos modelos preditivos.
+
+2. **Separação Clara dos Regimes Operacionais da Usina:**
+   - O gráfico de dispersão POA × Potência confirmou quatro comportamentos distintos: operação linear proporcional ao sol, limitação nominal (*clipping*) em **125 kW**, cortes externos (*curtailment*) em patamar de **~60 kW** e paradas forçadas (**0 kW**) mesmo sob alta irradiância.
+
+3. **Distinção entre Perdas Sistêmicas e Falhas Pontuais:**
+   - O gráfico diário e o mapa de calor `20 × 31` comprovaram que quedas globais de PR em datas específicas (como os dias de *curtailment*) afetam todos os inversores simultaneamente (colunas inteiras amareladas), enquanto quedas severas em células ou linhas isoladas apontam equipamentos específicos com degradação ou indisponibilidade que lideram o topo do ranking de baixa performance.
+
+4. **Correlação vs. Causalidade na Telemetria Fotovoltaica:**
+   - **`TEMPPVMODULE` × `potencia_ativa_kw` (`r = +0,79`) — Variável Confundidora:** O aquecimento dos módulos não provoca aumento de potência; ambos sobem juntos por serem causados simultaneamente pela **irradiância solar** (`SLOPETRANSIENTIRRADIATION`, com `r = 0,88` com a temperatura do módulo e `r = 0,91` com a potência). Ao descontar o efeito da irradiância via `pr_intervalo`, a correlação térmica torna-se negativa (`TEMPPVMODULE × pr_intervalo = -0,27`), comprovando a perda física de eficiência pelo calor.
+   - **`INTERNALAIRTEMPERATURE` × `potencia_ativa_kw` (`r = +0,70`) — Causalidade Reversa:** É o processamento de alta potência elétrica (somado à temperatura ambiente, `r = 0,82`) que aquece o interior do inversor, e não o inverso.
+   - **`MPPT1CURRENT` × `TOTALDCPOWER` × `potencia_ativa_kw` (`r = +1,00`) — Identidade Física:** Decorre diretamente da equação eletrotécnica de potência (`P = V × I` sob tensão MPPT estabilizada), e não de causalidade estatística independente.
+   - **`hora_decimal` × `AMBIENTTEMPERATURE` (`r = +0,49`) — Marcador Cronológico:** O horário apenas acompanha o ciclo diário de aquecimento térmico acumulado, sem exercer efeito físico direto sobre o ar.
 
 

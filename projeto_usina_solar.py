@@ -696,3 +696,4 @@ ranking['disponibilidade_pct'] = (
 ranking = ranking.sort_values('pr_mensal', ascending=True)
 print("\nRanking dos 20 Inversores (ordenado do menor para o maior PR mensal):")
 print(ranking.round(3).to_string())
+
