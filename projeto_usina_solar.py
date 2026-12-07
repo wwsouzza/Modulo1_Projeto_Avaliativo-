@@ -556,3 +556,143 @@ print(f"Erro médio absoluto - Método (b) Potência*5min vs {col_energia_scada}
 print(f"Diferença média absoluta - PR Calculado vs PLANTPR (SCADA): {df_val_scada['DIF_PR_ABS'].abs().mean():.4f}")
 print("\nAmostra dos 5 primeiros dias da validação SCADA:")
 print(df_val_scada[['DATA', col_energia_scada, 'ENERGIA_A_TODAYYIELD_KWH', 'ENERGIA_B_POTENCIA_KWH', 'PLANTPR', 'PR_CALCULADO']].head().to_string(index=False))
+
+
+#===============================================================================
+# FASE 4: CORRELAÇÃO CLIMA × GERAÇÃO E ANÁLISE DE PERFORMANCE
+# ==============================================================================
+
+# * **Compatibilidade de nomenclatura (`df_integrado` e `df_sol`):** Criação de cópias de 
+# referência a partir de `df_merged` e `df_valido` (gerados na Fase 3) para manter 
+# os nomes esperados nas etapas analíticas sem alterar o pipeline anterior.
+# * **Recorte operacional diurno (`df_sol`, irradiância >= 200 W/m²):** Execução das 
+# correlações, dispersão e PR médio por inversor apenas no período útil de sol, 
+# evitando que leituras zeradas à noite inflacionem artificialmente as correlações 
+# lineares e distorçam a média de eficiência dos inversores.
+# * **Base completa (`df_integrado`) para energia mensal:** No ranking final, integração 
+# da energia total sobre todos os intervalos do mês (incluindo início da manhã e fim de 
+# tarde abaixo de 200 W/m²) para não descartar energia real produzida.
+
+#------------------------------------------------------------------------------------
+# 4.1 Mapa de calor de correlação de Pearson (>= 10 variáveis)
+#------------------------------------------------------------------------------------
+
+# * **Seleção de 12 variáveis representativas:** Inclusão simultânea de grandezas climáticas
+# (irradiâncias inclinada e horizontal, temperaturas ambiente e do módulo, vento), 
+# telemetria elétrica (tensão, corrente, potências CC/CA) e indicadores de desempenho 
+# (`pr_intervalo`, `hora_decimal`) para mapear os direcionadores da geração e detectar 
+# colinearidades fortes antes da modelagem.
+# * **Coeficiente de Pearson com escala centralizada (`center=0`):** Uso do mapa 
+# divergente `coolwarm` com valores anotados (`fmt='.2f'`) para distinguir rapidamente 
+# relações positivas, negativas e nulas.
+
+# Compatibilidade com os nomes gerados na Fase 3
+df_integrado = df_merged.copy()
+df_sol = df_valido.copy()
+
+cols_corr = [
+    'SLOPETRANSIENTIRRADIATION', 'TRANSIENTHORIZONTALIRRADIATION', 'AMBIENTTEMPERATURE',
+    'TEMPPVMODULE', 'WINDSPEED', 'INTERNALAIRTEMPERATURE', 'MPPT1VOLTAGE',
+    'MPPT1CURRENT', 'TOTALDCPOWER', 'potencia_ativa_kw', 'pr_intervalo', 'hora_decimal'
+]
+plt.figure(figsize=(12, 9))
+sns.heatmap(df_sol[cols_corr].corr(method='pearson'), annot=True, fmt='.2f', cmap='coolwarm', center=0)
+plt.title('Matriz de Correlação de Pearson - Clima, Telemetria e Performance')
+plt.tight_layout()
+plt.savefig('fase4_Matriz de Correlação de Pearson.png', dpi=150, bbox_inches='tight')
+#plt.show()
+
+#------------------------------------------------------------------------------------
+# 4.2 Dispersão Irradiância no Plano vs. Potência Ativa (Regimes Operacionais)
+#------------------------------------------------------------------------------------
+#
+# * **Amostragem aleatória reprodutível (`n=15000`, `random_state=42`):** Redução 
+# controlada da densidade de pontos com transparência (`alpha=0.4` e `s=15`) para 
+# evitar sobreposição excessiva (*overplotting*) e tornar nítida a separação visual 
+# entre operação normal, *clipping*, *curtailment* e falhas.
+# * **Codificação cromática por `baixa_performance`:** Separação binária em azul 
+# (`0` = normal) e vermelho (`1` = baixa performance) para evidenciar os patamares 
+# anômalos sob alta irradiância.
+
+amostra_disp = df_sol.sample(n=15000, random_state=RANDOM_STATE)
+plt.figure(figsize=(10, 6))
+sns.scatterplot(
+    data=amostra_disp, x='SLOPETRANSIENTIRRADIATION', y='potencia_ativa_kw',
+    hue='baixa_performance', palette={0: '#1f77b4', 1: '#d62728'}, alpha=0.4, s=15
+)
+plt.title('Dispersão Irradiância POA × Potência Ativa: Regimes de Operação')
+plt.xlabel('Irradiância no Plano (W/m²)')
+plt.ylabel('Potência Ativa (kW)')
+plt.legend(title='Baixa Performance')
+plt.savefig('fase4_baixa_performance.png', dpi=150, bbox_inches='tight')
+#plt.show()
+
+#------------------------------------------------------------------------------------------
+# ## 4.3 Energia Diária × Irradiação Diária
+#------------------------------------------------------------------------------------------
+
+# * **Conversão de escala para MWh (`/ 1e6`):** Ajuste da unidade de `DAILYYIELDOFPLANT` 
+# para facilitar a leitura do eixo vertical no resumo diário da usina.
+# * **Rotulagem seletiva de dias críticos (`PLANTPR < 0.72`):** Anotação automática em 
+# vermelho apenas das datas abaixo do limiar de 72% de rendimento, evitando poluição visual 
+# e destacando os dias afetados por perda sistêmica.
+
+corr_diaria = df_diario['DAILYIRRADIATION'].corr(df_diario['DAILYYIELDOFPLANT'])
+plt.figure(figsize=(8, 5))
+sns.scatterplot(data=df_diario, x='DAILYIRRADIATION', y=df_diario['DAILYYIELDOFPLANT'] / 1e6, s=80)
+for _, r in df_diario[df_diario['PLANTPR'] < 0.72].iterrows():
+    plt.annotate(r['DATA'].strftime('%d/%m'), (r['DAILYIRRADIATION'] + 80, r['DAILYYIELDOFPLANT'] / 1e6), color='red', fontweight='bold')
+plt.title(f'Energia Diária vs. Irradiação Diária (Pearson r = {corr_diaria:.3f})')
+plt.xlabel('Irradiação Diária POA (Wh/m²)')
+plt.ylabel('Energia Diária da Usina (MWh)')
+plt.savefig('fase4_energia_vs_irradiacao_diaria.png', dpi=150, bbox_inches='tight')
+#plt.show()
+
+#--------------------------------------------------------------------------
+# ## 4.4 Mapa de Calor: PR Diário por Inversor
+#--------------------------------------------------------------------------
+
+# * **Identificador curto (`INV_CURTO`) e matriz `pivot_table` (`20 × 31`):** Remoção do 
+# prefixo fixo `2093517_1_` para melhorar a legibilidade do eixo vertical e cruzamento 
+# de cada inversor contra os 31 dias de outubro pela média diária de `pr_intervalo`.
+# * **Escala divergente padronizada (`RdYlGn`, `vmin=0.45`, `vmax=0.86`):** Fixação dos 
+# limites de cor para permitir distinguir visualmente eventos sistêmicos (colunas inteiras 
+# amareladas) de falhas pontuais por equipamento (células ou linhas isoladas em vermelho).
+
+df_sol['DIA_NUM'] = df_sol['DEVICETIME'].dt.day
+df_sol['INV_CURTO'] = df_sol['PSKEY'].str.replace('2093517_1_', '', regex=False)
+pr_heatmap = df_sol.pivot_table(index='INV_CURTO', columns='DIA_NUM', values='pr_intervalo', aggfunc='mean')
+
+plt.figure(figsize=(16, 8))
+sns.heatmap(pr_heatmap, cmap='RdYlGn', vmin=0.45, vmax=0.86, annot=True, fmt='.2f', annot_kws={'size': 7})
+plt.title('Mapa de Calor do Performance Ratio (PR) Diário por Inversor - Outubro/2026')
+plt.xlabel('Dia de Outubro de 2026')
+plt.ylabel('Inversor (Caixa_Endereço)')
+plt.tight_layout()
+plt.savefig('fase4_mapa_de_Calor.png', dpi=150, bbox_inches='tight')
+#plt.show()
+
+#-----------------------------------------------------------------------------------------
+# ## 4.5 Ranking Consolidado dos 20 Inversores
+#-----------------------------------------------------------------------------------------
+
+# * **Normalização por produtividade específica (`energia_mes_kwh / potencia_instalada_kwp`):
+# ** Divisão da energia mensal pela potência nominal estimada de cada inversor para permitir
+# comparação justa entre equipamentos.
+# * **Disponibilidade medida no recorte diurno (`df_sol`):** Cálculo do percentual de 
+# intervalos com `TOTALACTIVEPOWER > 0` apenas quando há irradiância suficiente para operar 
+# (`>= 200 W/m²`), ordenando o ranking por `pr_mensal` crescente para priorizar a 
+# manutenção dos piores desempenhos.
+
+ranking = df_integrado.groupby('PSKEY').agg(
+    energia_mes_kwh=('TOTALACTIVEPOWER', lambda s: (s * (5.0 / 60.0)).sum() / 1000.0),
+    potencia_instalada_kwp=('potencia_instalada_kwp', 'first')
+)
+ranking['produtividade_kwh_kwp'] = ranking['energia_mes_kwh'] / ranking['potencia_instalada_kwp']
+ranking['pr_mensal'] = df_sol.groupby('PSKEY')['pr_intervalo'].mean()
+ranking['disponibilidade_pct'] = (
+    df_sol.groupby('PSKEY')['TOTALACTIVEPOWER'].apply(lambda s: (s > 0).mean() * 100)
+)
+ranking = ranking.sort_values('pr_mensal', ascending=True)
+print("\nRanking dos 20 Inversores (ordenado do menor para o maior PR mensal):")
+print(ranking.round(3).to_string())
