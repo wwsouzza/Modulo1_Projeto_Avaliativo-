@@ -200,31 +200,10 @@ Com os problemas mapeados na Fase 1, foi executado um pipeline de limpeza e reco
 ============================================================================================
 # Correlação Clima x Geração e Análise de Performance - fase4 (fase/analise-diagnose)
 ============================================================================================
-######
+
 Com a base integrada e validada da Fase 3 (`df_integrado`, `df_sol` e `df_diario`), foi executada a análise de correlação entre clima e geração, o diagnóstico visual dos regimes operacionais e o ranqueamento de desempenho dos 20 inversores ao longo de outubro de 2026.
 
-## 4.1 Resumo das Decisões Executadas
-
-1. **Recorte Operacional e Integração de Métricas:**
-   - As análises de correlação, dispersão e PR médio por inversor foram restritas ao período diurno (`df_sol`, com irradiância `>= 200 W/m²`) para evitar distorções causadas por leituras noturnas zeradas, enquanto o cálculo de energia mensal (`energia_mes_kwh`) utilizou a base completa (`df_integrado`) para contabilizar toda a geração do mês.
-
-2. **Matriz de Correlação de Pearson (12 Variáveis):**
-   - Foram selecionadas variáveis climáticas, elétricas e temporais em `df_sol` para mapear os direcionadores da potência ativa e identificar colinearidades fortes (como irradiância inclinada vs. horizontal) antes da etapa de modelagem.
-
-3. **Diagnóstico Visual de Regimes Operacionais (Dispersão POA × Potência):**
-   - Foi utilizada uma amostra aleatória reprodutível de **15.000 leituras** (`random_state=42`) com transparência (`alpha=0.4`) e diferenciação por cor (`baixa_performance`) para evitar *overplotting* e separar visualmente operação normal, *clipping*, *curtailment* e falhas.
-
-4. **Análise Agregada Diária (`df_diario`) e Mapa de Calor (`20 × 31`):**
-   - No gráfico diário de energia (MWh) vs. irradiação, foram rotulados automaticamente em vermelho apenas os dias com `PLANTPR < 0.72`.
-   - No mapa de calor de PR diário por inversor, adotou-se a escala divergente `RdYlGn` (`0.45` a `0.86`) para separar eventos sistêmicos da usina de falhas individuais por inversor.
-
-5. **Ranking Consolidado dos Inversores:**
-   - Os 20 inversores foram ordenados por `pr_mensal` crescente, consolidando energia total mensal (`kWh`), produtividade específica (`kWh/kWp`) e disponibilidade operacional diurna (`TOTALACTIVEPOWER > 0` em `df_sol`).
-
-
-
-
-## 4.2 Conclusões da Fase 4
+## Conclusões da Fase 4
 
 1. **Principais Direcionadores da Geração e Multicolinearidade:**
    - A irradiância no plano inclinado (`SLOPETRANSIENTIRRADIATION`, `r = +0,91`) e a corrente CC (`MPPT1CURRENT`, `r = +1,00`) são as variáveis mais fortemente associadas à potência ativa gerada.
@@ -243,7 +222,11 @@ Com a base integrada e validada da Fase 3 (`df_integrado`, `df_sol` e `df_diario
    - **`hora_decimal` × `AMBIENTTEMPERATURE` (`r = +0,49`) — Marcador Cronológico:** O horário apenas acompanha o ciclo diário de aquecimento térmico acumulado, sem exercer efeito físico direto sobre o ar.
 
 
-## 5.2 Conclusões da Fase 5
+================================================================================
+# Regressão: Modelo de Geração Esperada - fase5 (fase/regressao)
+================================================================================
+
+## Conclusões da Fase 5
 
 1. **Capacidade Preditiva e Controle de Superajuste (*Overfitting*):**
    - A geração elétrica em regime saudável é explicada com altíssima precisão pelas variáveis meteorológicas e pela potência nominal instalada (`R² = 1,00` arredondado em teste).
@@ -256,4 +239,19 @@ Com a base integrada e validada da Fase 3 (`df_integrado`, `df_sol` e `df_diario
 3. **Insumo Direto para a Matriz de Custos da Fase 7:**
    - Cada intervalo anômalo representa uma perda média de **2,978 kWh**, estabelecendo um custo médio empírico de **R$ 1,49 por Falso Negativo (`custo_medio_fn`)** para fundamentar a avaliação econômica dos classificadores.
 
-   
+
+================================================================================
+# Classificação: Detector de Baixa Performance - fase6 (fase/classificacao)
+================================================================================
+
+ ## Conclusões da Fase 6
+
+1. **Superação do Baseline e Armadilha da Acurácia:**
+   - O `DummyClassifier` atinge **92% de acurácia** (`0,92`) apenas prevendo `Normal (0)` em todos os intervalos, mas registra **`recall_1 = 0,00`** e **`f1_teste = 0,00`**, deixando passar todas as **887 falhas reais (`FN = 887`)**. Ambos os modelos treinados superam amplamente essa régua na detecção da classe minoritária.
+
+2. **Efeito do Balanceamento, Overfitting e Trade-off Precisão × Recall:**
+   - Com o treino balanceado em 50/50, tanto o KNN quanto a Árvore passam a priorizar a detecção da classe rara, elevando o gap de superajuste em configurações sem restrição (`max_depth=None` e `n_neighbors=1` atingem `f1_treino = 1,00` contra `0,68` e `0,62` no teste).
+   - No confronto entre os finalistas, observa-se um trade-off claro: o **`KNN (K=5, Padronizado)`** entrega maior equilíbrio global (**`F1 = 0,54`**, **`Precisão = 0,48`**, `FP = 597`, `FN = 335`), enquanto a **`Árvore (max_depth=8)`** maximiza a sensibilidade (**`Recall = 0,80`**, capturando **713 de 887 falhas** e reduzindo `FN` para **174**, ao custo de `FP = 1.656` e `Precisão = 0,30`).
+
+3. **Fatores Físicos Determinantes e Interpretabilidade Operacional:**
+   - A análise de `feature_importances_` e `export_text` demonstra que **86%** do poder de decisão da árvore concentra-se em três variáveis físicas: **`MPPT1VOLTAGE` (57%)**, **`potencia_instalada_kwp` (18%)** e **`INTERNALAIRTEMPERATURE` (11%)**, permitindo diagnosticar quedas de tensão nos arranjos CC, aquecimento interno dos inversores e diferenças de porte dos equipamentos por meio de regras legíveis.  

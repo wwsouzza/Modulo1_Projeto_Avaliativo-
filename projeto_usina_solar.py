@@ -14,6 +14,10 @@ from sklearn.metrics import (mean_absolute_error, root_mean_squared_error, r2_sc
 classification_report, confusion_matrix, f1_score, precision_score, recall_score)
 from imblearn.over_sampling import SMOTE
 from sklearn.pipeline import make_pipeline
+from sklearn.utils import resample
+from sklearn.dummy import DummyClassifier
+from sklearn.tree import export_text
+from sklearn.metrics import ConfusionMatrixDisplay
 
 # Configuração de parâmetros para visualização completo do describe
 pd.set_option('display.max_columns', None)
@@ -831,3 +835,177 @@ print("\nEnergia e Receita Perdidas por Inversor (Outubro/2026):")
 print(perdas_por_inversor.round(2).to_string())
 print(f"\nTOTAL PERDIDO NO MÊS: {total_kwh_perdido:,.2f} kWh | R$ {total_reais_perdido:,.2f}")
 print(f"Energia perdida média por intervalo anômalo: {energia_perdida_media_intervalo:.3f} kWh -> Custo médio FN: R$ {custo_medio_fn:.2f}")
+
+
+# ==============================================================================
+# FASE 6: CLASSIFICAÇÃO — DETECTOR DE BAIXA PERFORMANCE
+# ==============================================================================
+
+# * **Base diurna completa (`df_sol`, irradiância >= 200 W/m²):** Uso de todos os 
+# intervalos diurnos (normais `0` e anômalos `1`), pois o detector precisa aprender a 
+# distinguir ambas as classes em operação solar.
+# * **Proteção contra vazamento de dados (`colunas_proibidas`):** Exclusão explícita de 
+# `potencia_ativa_kw`, `pr_intervalo` e `TOTALDCPOWER`, mantendo apenas variáveis 
+# climáticas, temporais, nominais (`potencia_instalada_kwp`) e telemetria auxiliar 
+# (`MPPT1VOLTAGE`, `INTERNALAIRTEMPERATURE`). Como `baixa_performance` é definida por 
+# `pr_intervalo < 0,70`, manter a potência ou o PR permitiria ao modelo deduzir a resposta 
+# pela própria fórmula do alvo.
+# * **Divisão estratificada (`test_size=0.20`, `stratify=rotulos`, `random_state=42`):
+# ** Garantia de que a proporção da classe minoritária (`baixa_performance == 1`) seja 
+# idêntica no treino e no teste.
+# * **Tratamento de desbalanceamento restrito ao treino (`upsample` da classe minoritária):
+# ** Reamostragem com reposição apenas sobre `atributos_treino` e `rotulos_treino`, 
+# mantendo `atributos_teste` intacto para uma avaliação realista.
+
+
+# 6.1 Separação de atributos e rótulo sem vazamento
+colunas_preditoras = [
+    'SLOPETRANSIENTIRRADIATION', 'TRANSIENTHORIZONTALIRRADIATION',
+    'AMBIENTTEMPERATURE', 'TEMPPVMODULE', 'WINDSPEED',
+    'INTERNALAIRTEMPERATURE', 'MPPT1VOLTAGE',
+    'hora_decimal', 'potencia_instalada_kwp'
+]
+colunas_proibidas = ['potencia_ativa_kw', 'pr_intervalo', 'TOTALDCPOWER']
+alvo_classe = 'baixa_performance'
+
+atributos = df_sol[colunas_preditoras]
+rotulos = df_sol[alvo_classe]
+
+atributos_treino, atributos_teste, rotulos_treino, rotulos_teste = train_test_split(
+    atributos, rotulos, test_size=0.20, random_state=42, stratify=rotulos
+)
+
+# Balanceamento (oversampling da classe minoritária) exclusivamente no conjunto de treino
+treino_completo = atributos_treino.copy()
+treino_completo[alvo_classe] = rotulos_treino
+
+classe_maioritaria = treino_completo[treino_completo[alvo_classe] == 0]
+classe_minoritaria = treino_completo[treino_completo[alvo_classe] == 1]
+
+classe_minoritaria_balanceada = resample(
+    classe_minoritaria,
+    replace=True,
+    n_samples=len(classe_maioritaria),
+    random_state=42
+)
+
+treino_balanceado = pd.concat([classe_maioritaria, classe_minoritaria_balanceada])
+atributos_treino_bal = treino_balanceado[colunas_preditoras]
+rotulos_treino_bal = treino_balanceado[alvo_classe]
+
+print(f"Proporção classe 1 no teste (intacto): {rotulos_teste.mean():.2%}")
+print(f"Proporção classe 1 no treino balanceado: {rotulos_treino_bal.mean():.2%}")
+
+# ## 6.2 Otimização de Hiperparâmetros e Curva Treino × Teste (`F1` da Classe 1)
+#
+# * **Régua de referência (`DummyClassifier(strategy='most_frequent')`):
+# ** Inclusão do detector preguiçoso para demonstrar por que a acurácia isolada engana 
+# em bases desbalanceadas.
+# * **Encapsulamento do `StandardScaler` via `make_pipeline` no KNN:** Padronização 
+# aplicada exclusivamente nos modelos baseados em distância (`KNeighborsClassifier`), 
+# evitando que a escala da irradiância (centenas de W/m²) domine variáveis como 
+# temperatura e hora.
+# * **Varredura de complexidade (`max_depth` e `n_neighbors`) pelo `F1-Score` da 
+# classe 1:** Avaliação em treino e teste para detectar superajuste (`max_depth=None` e 
+# `n_neighbors=1`) e selecionar o ponto de equilíbrio antes da avaliação detalhada.
+
+linhas_curva_clf = []
+
+for profundidade in [2, 4, 6, 8, 12, None]:
+    arvore = DecisionTreeClassifier(max_depth=profundidade, random_state=42)
+    arvore.fit(atributos_treino_bal, rotulos_treino_bal)
+    linhas_curva_clf.append({
+        'modelo': 'arvore',
+        'parametro': f'max_depth={profundidade}',
+        'f1_treino': f1_score(rotulos_treino_bal, arvore.predict(atributos_treino_bal)),
+        'f1_teste': f1_score(rotulos_teste, arvore.predict(atributos_teste))
+    })
+
+for quantidade_vizinhos in [1, 3, 5, 9, 15, 31]:
+    knn = make_pipeline(StandardScaler(), KNeighborsClassifier(n_neighbors=quantidade_vizinhos, n_jobs=-1))
+    knn.fit(atributos_treino_bal, rotulos_treino_bal)
+    linhas_curva_clf.append({
+        'modelo': 'knn',
+        'parametro': f'n_neighbors={quantidade_vizinhos}',
+        'f1_treino': f1_score(rotulos_treino_bal, knn.predict(atributos_treino_bal)),
+        'f1_teste': f1_score(rotulos_teste, knn.predict(atributos_teste))
+    })
+
+curva_classificacao = pd.DataFrame(linhas_curva_clf)
+curva_classificacao['diferenca_overfit'] = curva_classificacao['f1_treino'] - curva_classificacao['f1_teste']
+print("\nCurva de Otimização Treino vs. Teste (F1 Classe 1):")
+print(curva_classificacao.round(4).to_string(index=False))
+
+# ## 6.3 Comparação Final, Matrizes de Confusão e Interpretabilidade da Árvore
+#
+# * **Confronto direto entre `baseline`, `KNN` e `Árvore` no mesmo conjunto de teste:** Consolidação de `acuracia`, `precisao_1`, `recall_1`, `f1_teste`, `alarmes_falsos` (`FP`) e `falhas_perdidas` (`FN`) para fundamentar a decisão técnica e de negócio.
+# * **Visualização pareada das matrizes de confusão (`fase6_matrizes_confusao.png`):** Uso de `ConfusionMatrixDisplay.from_predictions` lado a lado para comparar o padrão de erros entre KNN e Árvore de Decisão.
+# * **Extração de regras legíveis e importância de atributos (`export_text` e `feature_importances_`):** Inspeção das condições físicas aprendidas pela árvore para validar a coerência operacional dos alertas.
+
+modelo_baseline = DummyClassifier(strategy='most_frequent').fit(atributos_treino, rotulos_treino)
+modelo_knn = make_pipeline(StandardScaler(), KNeighborsClassifier(n_neighbors=5, n_jobs=-1)).fit(
+    atributos_treino_bal, rotulos_treino_bal
+)
+modelo_arvore = DecisionTreeClassifier(max_depth=8, random_state=42).fit(
+    atributos_treino_bal, rotulos_treino_bal
+)
+
+finalistas_clf = {
+    'Baseline (Most Frequent)': modelo_baseline,
+    'KNN (K=5, Padronizado)': modelo_knn,
+    'Árvore (max_depth=8)': modelo_arvore
+}
+
+linhas_quadro_clf = []
+for nome_modelo, modelo in finalistas_clf.items():
+    previsto_teste = modelo.predict(atributos_teste)
+    tn, fp, fn, tp = confusion_matrix(rotulos_teste, previsto_teste, labels=[0, 1]).ravel()
+    linhas_quadro_clf.append({
+        'modelo': nome_modelo,
+        'acuracia': (tn + tp) / (tn + fp + fn + tp),
+        'precisao_1': precision_score(rotulos_teste, previsto_teste, zero_division=0),
+        'recall_1': recall_score(rotulos_teste, previsto_teste, zero_division=0),
+        'f1_teste': f1_score(rotulos_teste, previsto_teste, zero_division=0),
+        'VN': tn,
+        'FP (alarmes_falsos)': fp,
+        'FN (falhas_perdidas)': fn,
+        'VP': tp
+    })
+
+tabela_final_classificacao = pd.DataFrame(linhas_quadro_clf)
+print("\nQuadro Comparativo Final dos Classificadores (Teste):")
+print(tabela_final_classificacao.round(4).to_string(index=False))
+
+# Gráfico das Matrizes de Confusão lado a lado
+previsoes_knn = modelo_knn.predict(atributos_teste)
+previsoes_arvore = modelo_arvore.predict(atributos_teste)
+
+figura, eixos = plt.subplots(1, 2, figsize=(11, 4.5))
+for eixo, (titulo_clf, preds) in zip(
+    eixos, [('KNN (K=5)', previsoes_knn), ('Árvore (max_depth=8)', previsoes_arvore)]
+):
+    ConfusionMatrixDisplay.from_predictions(
+        rotulos_teste, preds, labels=[0, 1],
+        display_labels=['Normal (0)', 'Baixa Perf (1)'],
+        cmap='Blues', colorbar=False, ax=eixo
+    )
+    eixo.set_title(titulo_clf)
+    eixo.set_xlabel('Previsto')
+    eixo.set_ylabel('Real')
+
+figura.tight_layout()
+figura.savefig('fase6_matrizes_confusao.png', dpi=150)
+#plt.show()
+
+# Interpretabilidade: Importância das variáveis e primeiras regras da Árvore
+importancias_clf = pd.Series(
+    modelo_arvore.feature_importances_, index=colunas_preditoras
+).sort_values(ascending=False)
+print("\nImportância das Variáveis na Árvore de Classificação:")
+print(importancias_clf.round(4).to_string())
+
+arvore_legivel = DecisionTreeClassifier(max_depth=3, random_state=42).fit(
+    atributos_treino_bal, rotulos_treino_bal
+)
+print("\nPrimeiras Regras de Decisão (Profundidade 3):")
+print(export_text(arvore_legivel, feature_names=colunas_preditoras))
