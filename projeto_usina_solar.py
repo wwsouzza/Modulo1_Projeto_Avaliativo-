@@ -697,3 +697,27 @@ ranking = ranking.sort_values('pr_mensal', ascending=True)
 print("\nRanking dos 20 Inversores (ordenado do menor para o maior PR mensal):")
 print(ranking.round(3).to_string())
 
+# Grafico de linhas do PR horário de todos os 20 inversores no dia 26/10
+dia_escolhido = df_sol[df_sol['DEVICETIME'].dt.day == 26]
+todos_inversores = sorted(dia_escolhido['INV_CURTO'].unique())
+cores_20 = plt.cm.tab20(np.linspace(0, 1, len(todos_inversores)))
+
+figura, eixo = plt.subplots(figsize=(12, 5.5))
+for inversor, cor in zip(todos_inversores, cores_20):
+    leituras = dia_escolhido[dia_escolhido['INV_CURTO'] == inversor].sort_values('hora_decimal')
+    eixo.plot(leituras['hora_decimal'], leituras['pr_intervalo'], linewidth=1.4, alpha=0.85, color=cor, label=inversor)
+
+eixo.axhline(0.70, color='#333333', linestyle='--', linewidth=1)
+eixo.set_xlabel('Hora do dia')
+eixo.set_ylabel('PR do intervalo')
+eixo.set_title('26/10: PR Horário de Todos os 20 Inversores')
+eixo.legend(ncol=2, fontsize=8, frameon=False, bbox_to_anchor=(1.01, 1), loc='upper left')
+eixo.grid(alpha=0.25)
+eixo.spines[['top', 'right']].set_visible(False)
+
+figura.tight_layout()
+figura.savefig('fase4_pr_todos_20_cores.png', dpi=150)
+#plt.close(figura)
+abaixo_070 = dia_escolhido[dia_escolhido['pr_intervalo'] < 0.70]['INV_CURTO'].value_counts()
+print("Inversores com PR < 0.70 no dia 26/10:\n", abaixo_070)
+
