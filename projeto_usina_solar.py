@@ -11,13 +11,16 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.neighbors import KNeighborsRegressor, KNeighborsClassifier
 from sklearn.tree import DecisionTreeRegressor, DecisionTreeClassifier
 from sklearn.metrics import (mean_absolute_error, root_mean_squared_error, r2_score,
-classification_report, confusion_matrix, f1_score, precision_score, recall_score)
-from imblearn.over_sampling import SMOTE
+    accuracy_score, classification_report, confusion_matrix, f1_score, precision_score, recall_score)
 from sklearn.pipeline import make_pipeline
-from sklearn.utils import resample
 from sklearn.dummy import DummyClassifier
 from sklearn.tree import export_text
 from sklearn.metrics import ConfusionMatrixDisplay
+from sklearn.dummy import DummyRegressor
+from imblearn.under_sampling import RandomUnderSampler
+from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import OneHotEncoder
+
 
 # Configuração de parâmetros para visualização completo do describe
 pd.set_option('display.max_columns', None)
@@ -66,7 +69,7 @@ print(f"Inversores   -> Primeira linha: {df_inv_teste['DEVICETIME'].iloc[0]} | �
 
 # 1.2 Carga Corrigida (Aplicando na_values e skipfooter)
 #    - Aplicou-se na_values=[' ', ''] para converter células vazias em NaN nativo.
-#    - Aplicou-se skipfooter=1 com engine='python' na estação para ignorar o log final.
+#    - Aplicou-se skipfooter=1 com engine='python' na estação para ignorar a linha final.
 #    - As tabelas carregadas foram nomeadas com sufixo '_raw' para manter os dados
 #      originais intactos para auditoria "antes vs. depois" na Fase 2.
 na_tokens = [' ', '']
@@ -75,7 +78,6 @@ df_diario_raw = pd.read_csv('usina_diario_out2026.csv', na_values=na_tokens)
 df_meteo_raw = pd.read_csv('estacao_meteorologica_5min_out2026.csv', na_values=na_tokens,
     skipfooter=1, engine='python')
 df_inv_raw = pd.read_csv('inversores_5min_out2026.csv', na_values=na_tokens)
-print("\n=== CONFIRMAÇÃO APÓS CARGA CORRIGIDA ===")
 print("\n=== CONFIRMAÇÃO APÓS CARGA CORRIGIDA ===")
 print("Última linha de df_meteo_raw agora (sem o rodapé):", df_meteo_raw[['PSKEY', 'DEVICETIME', 'SLOPETRANSIENTIRRADIATION']].tail(1).to_dict('records'))
 print("Células com espaço em branco (' ') restantes em Inversores:", (df_inv_raw == ' ').sum().sum())
@@ -283,7 +285,7 @@ print(f"Duplicatas removidas -> Estação: {dup_meteo} | Inversores: {dup_inv}")
 # 1) Estouro de registrador e picos espúrios
 #    Valores de 2.147.483.647 W  e 3.276,7 °C , além de picos espúrios de 
 #    irradiância (> 1.500 W/m², acima da constante solar)
-#    Foram convertidos em NaN para reconstrução posterior. A decisão de negócio   
+#    Foram convertidos em NaN para reconstrução posterior. Foi uma decisão de negócio   
 df_inv.loc[df_inv['TOTALACTIVEPOWER'] > 150000, 'TOTALACTIVEPOWER'] = np.nan
 df_inv.loc[df_inv['INTERNALAIRTEMPERATURE'] > 150, 'INTERNALAIRTEMPERATURE'] = np.nan
 df_meteo.loc[df_meteo['AMBIENTTEMPERATURE'] > 70, 'AMBIENTTEMPERATURE'] = np.nan
@@ -291,7 +293,7 @@ df_meteo.loc[df_meteo['SLOPETRANSIENTIRRADIATION'] > 1500, 'SLOPETRANSIENTIRRADI
 
 # 2) Ruído (offset) do piranômetro durante a noite (20h às 04h55 -> 0.0 W/m²)
 #    Leituras de irradiância entre 20h e 04h55 foram zeradas (0.0 W/m²) para eliminar
-#    o offset elétrico noturno do piranômetro.
+#    o offset elétrico noturno do sensor.
 horas_meteo = df_meteo['DEVICETIME'].dt.hour
 mask_noite = (horas_meteo >= 20) | (horas_meteo < 5)
 df_meteo.loc[mask_noite, ['SLOPETRANSIENTIRRADIATION', 'TRANSIENTHORIZONTALIRRADIATION']] = 0.0
@@ -475,7 +477,7 @@ assert not df_valido[cols_obrigatorias].isna().any().any(), "Erro: nulos na jane
 #    Variável Alvo 'baixa_performance' e Desbalanceamento:
 #    - Definida na janela válida (SLOPETRANSIENTIRRADIATION >= 200 W/m²) como 1
 #      quando pr_intervalo < 0.70 e 0 caso contrário. O gráfico de barras evidencia
-#      o desbalanceamento das classes, fundamentando o uso de SMOTE na Fase 6.
+#      o desbalanceamento das classes, fundamentando o uso de RandomUnderSampler na Fase 6.
 
 # 5) baixa_performance (0 ou 1): 1 se pr_intervalo < 0.70; 0 caso contrário
 df_valido['baixa_performance'] = np.where(df_valido['pr_intervalo'] < 0.70, 1, 0)
@@ -511,56 +513,169 @@ plt.savefig('fase3_alvo_desbalanceamento.png', dpi=150, bbox_inches='tight')
 # ------------------------------------------------------------------------------
 # 3.4 Validação Cruzada contra o SCADA (Energia Diária e PR Diário)
 # ------------------------------------------------------------------------------
-#    Validação Cruzada contra o SCADA:
-#    - Energia diária calculada por (a) contador TODAYYIELD e (b) integração
-#      potencia_ativa_kw * (5/60) h, confrontadas com a energia oficial diária do
-#      SCADA, além da comparação entre o PR diário calculado e PLANTPR.
+# Validação cruzada:
+# - Método (a): energia diária pelo contador acumulado TODAYYIELD.
+# - Método (b): energia diária pela integração da potência ativa em intervalos
+#   de 5 minutos.
+# - Comparação dos dois métodos com a energia diária oficial do SCADA.
+# - Comparação do PR diário calculado com o PLANTPR oficial.
+#
+# IMPORTANTE:
+# Os métodos A e B utilizam df_inv, que contém as leituras dos inversores
+# mesmo quando não existe correspondência temporal na estação meteorológica.
+# A irradiância diária é calculada separadamente com df_meteo.
 
-# Método (a): Energia diária pelo contador acumulado TODAYYIELD (Wh -> kWh)
-energia_metodo_a = (
-    df_merged.groupby(['DATA', 'PSKEY'])['TODAYYIELD'].max()
-    .groupby('DATA').sum() / 1000.0
-).reset_index(name='ENERGIA_A_TODAYYIELD_KWH')
+# ------------------------------------------------------------------------------
+# Preparação das bases independentes
+# ------------------------------------------------------------------------------
 
-# Método (b): Energia diária somando potencia_ativa_kw * (5/60) h
-df_merged['ENERGIA_INTERVALO_KWH'] = df_merged['potencia_ativa_kw'] * (5.0 / 60.0)
-energia_metodo_b = (
-    df_merged.groupby('DATA')['ENERGIA_INTERVALO_KWH'].sum()
-    .reset_index(name='ENERGIA_B_POTENCIA_KWH')
-)
+# Cópia dos dados dos inversores para preservar df_inv original
+df_inv_validacao = df_inv.copy()
 
-# Potência instalada total da usina (soma das potências individuais estimadas em kWp)
+# Garantir que DEVICETIME esteja no formato datetime
+df_inv_validacao['DEVICETIME'] = pd.to_datetime(df_inv_validacao['DEVICETIME'])
+
+# Criar a data de referência para agrupamento diário
+df_inv_validacao['DATA'] = (df_inv_validacao['DEVICETIME'].dt.normalize())
+
+# Converter potência ativa de W para kW
+df_inv_validacao['potencia_ativa_kw'] = (df_inv_validacao['TOTALACTIVEPOWER'].fillna(0)
+.clip(lower=0) / 1000.0)
+
+# ------------------------------------------------------------------------------
+# Método (a): Energia diária pelo contador acumulado TODAYYIELD
+# ------------------------------------------------------------------------------
+
+# TODAYYIELD é um contador acumulado por inversor, em Wh.
+# Utilizamos o valor máximo diário de cada inversor e somamos os inversores.
+# A conversão de Wh para kWh é feita dividindo por 1000.
+
+energia_metodo_a = (df_inv_validacao.groupby(['DATA', 'PSKEY'])['TODAYYIELD'].max().groupby('DATA').sum(min_count=1).div(1000.0)
+    .reset_index(name='ENERGIA_A_TODAYYIELD_KWH'))
+
+# ------------------------------------------------------------------------------
+# Método (b): Energia diária pela integração da potência ativa
+# ------------------------------------------------------------------------------
+
+# Energia = Potência (kW) x Tempo (h)
+# Considerando intervalos de 5 minutos:
+# 5 / 60 = 0,08333 hora.
+
+df_inv_validacao['ENERGIA_INTERVALO_KWH'] = (df_inv_validacao['potencia_ativa_kw'] * (5.0 / 60.0))
+
+# Somar a energia de todos os inversores em cada dia
+energia_metodo_b = (df_inv_validacao.groupby('DATA')['ENERGIA_INTERVALO_KWH'].sum()
+    .reset_index(name='ENERGIA_B_POTENCIA_KWH'))
+
+# ------------------------------------------------------------------------------
+# Potência instalada total da usina
+# ------------------------------------------------------------------------------
+
 potencia_total_usina_kwp = mapa_potencia_kwp.sum()
-irrad_diaria_kwh_m2 = (
-    df_meteo.assign(DATA=pd.to_datetime(df_meteo['DEVICETIME'].dt.date))
-    .groupby('DATA')['SLOPETRANSIENTIRRADIATION']
-    .apply(lambda s: (s * (5.0 / 60.0)).sum() / 1000.0)
-    .reset_index(name='HSP_POA_KWH_M2')
+
+# ------------------------------------------------------------------------------
+# Irradiação diária no plano dos módulos (HSP)
+# ------------------------------------------------------------------------------
+
+# A irradiância é obtida da estação meteorológica.
+# Integração dos valores de irradiância em W/m² ao longo dos intervalos
+# de 5 minutos, convertendo o resultado para kWh/m².
+
+df_meteo_validacao = df_meteo.copy()
+df_meteo_validacao['DEVICETIME'] = pd.to_datetime(df_meteo_validacao['DEVICETIME'])
+df_meteo_validacao['DATA'] = (df_meteo_validacao['DEVICETIME'].dt.normalize())
+
+irrad_diaria_kwh_m2 = (df_meteo_validacao.groupby('DATA')['SLOPETRANSIENTIRRADIATION']
+    .apply(lambda s: (s.fillna(0).clip(lower=0) * (5.0 / 60.0)).sum() / 1000.0)
+    .reset_index(name='HSP_POA_KWH_M2'))
+
+# ------------------------------------------------------------------------------
+# Identificação da coluna oficial de energia diária do SCADA
+# ------------------------------------------------------------------------------
+
+# Priorizar a coluna DAILYYIELDOFPLANT, caso esteja disponível.
+# Se não estiver, procurar uma coluna de energia/yield compatível.
+
+if 'DAILYYIELDOFPLANT' in df_diario.columns:
+    col_energia_scada = 'DAILYYIELDOFPLANT'
+else:
+    colunas_energia = [c for c in df_diario.columns if ('YIELD' in c or 'ENERGY' in c) and 'TOTAL' not in c]
+
+    if not colunas_energia:
+        raise ValueError("Não foi encontrada uma coluna de energia diária no SCADA.")      
+
+    col_energia_scada = colunas_energia[0]
+
+# ------------------------------------------------------------------------------
+# Montagem da base de validação
+# ------------------------------------------------------------------------------
+
+df_val_scada = (df_diario[['DATA', col_energia_scada, 'PLANTPR']].merge(energia_metodo_a,on='DATA',how='inner')
+    .merge(energia_metodo_b, on='DATA', how='inner').merge(irrad_diaria_kwh_m2 ,on='DATA',how='inner'))
+
+# ------------------------------------------------------------------------------
+# Conversão de unidades: SCADA Wh -> kWh
+# ------------------------------------------------------------------------------
+
+# A coluna DAILYYIELDOFPLANT está em Wh.
+# Os métodos A e B estão em kWh.
+# Portanto, é obrigatório converter o SCADA antes da comparação.
+
+df_val_scada['ENERGIA_SCADA_KWH'] = (df_val_scada[col_energia_scada] / 1000.0)
+
+# ------------------------------------------------------------------------------
+# Cálculo do Performance Ratio diário
+# ------------------------------------------------------------------------------
+
+# PR = Energia produzida / (Potência instalada x HSP)
+# O resultado é comparado ao PLANTPR informado pelo SCADA.
+
+denominador_pr = (potencia_total_usina_kwp * df_val_scada['HSP_POA_KWH_M2'])
+
+df_val_scada['PR_CALCULADO'] = np.where(denominador_pr > 0, df_val_scada['ENERGIA_B_POTENCIA_KWH'] / denominador_pr,
+    np.nan)
+
+# ------------------------------------------------------------------------------
+# Diferenças percentuais entre os métodos e o SCADA
+# ------------------------------------------------------------------------------
+
+# Evitar divisão por zero na energia oficial do SCADA.
+df_val_scada['DIF_A_VS_SCADA_PCT'] = np.where(df_val_scada['ENERGIA_SCADA_KWH'] > 0,
+    ((df_val_scada['ENERGIA_A_TODAYYIELD_KWH'] - df_val_scada['ENERGIA_SCADA_KWH'])
+     / df_val_scada['ENERGIA_SCADA_KWH']) * 100, np.nan)
+
+df_val_scada['DIF_B_VS_SCADA_PCT'] = np.where(
+    df_val_scada['ENERGIA_SCADA_KWH'] > 0,
+    ((df_val_scada['ENERGIA_B_POTENCIA_KWH'] - df_val_scada['ENERGIA_SCADA_KWH'])
+     / df_val_scada['ENERGIA_SCADA_KWH']) * 100,
+    np.nan
 )
 
-# Identifica automaticamente a coluna de energia diária em df_diario
-col_energia_scada = [c for c in df_diario.columns if ('YIELD' in c or 'ENERGY' in c) and 'TOTAL' not in c][0]
+# Diferença absoluta entre o PR calculado e o PR oficial do SCADA
+df_val_scada['DIF_PR_ABS'] = (df_val_scada['PR_CALCULADO'] - df_val_scada['PLANTPR'])
 
-df_val_scada = (
-    df_diario[['DATA', col_energia_scada, 'PLANTPR']]
-    .merge(energia_metodo_a, on='DATA', how='inner')
-    .merge(energia_metodo_b, on='DATA', how='inner')
-    .merge(irrad_diaria_kwh_m2, on='DATA', how='inner')
-)
+# ------------------------------------------------------------------------------
+# Resultados da validação
+# ------------------------------------------------------------------------------
 
-df_val_scada['PR_CALCULADO'] = df_val_scada['ENERGIA_B_POTENCIA_KWH'] / (potencia_total_usina_kwp * df_val_scada['HSP_POA_KWH_M2'])
-df_val_scada['DIF_A_VS_SCADA_PCT'] = (df_val_scada['ENERGIA_A_TODAYYIELD_KWH'] - df_val_scada[col_energia_scada]) / df_val_scada[col_energia_scada] * 100
-df_val_scada['DIF_B_VS_SCADA_PCT'] = (df_val_scada['ENERGIA_B_POTENCIA_KWH'] - df_val_scada[col_energia_scada]) / df_val_scada[col_energia_scada] * 100
-df_val_scada['DIF_PR_ABS'] = df_val_scada['PR_CALCULADO'] - df_val_scada['PLANTPR']
-
-print("\n=== 3.4 VALIDAÇÃO CRUZADA CONTRA O SCADA (ENERGIA E PR DIÁRIO) ===")
-print(f"Potência instalada total estimada da usina: {potencia_total_usina_kwp:.2f} kWp")
-print(f"Coluna de energia do SCADA comparada: '{col_energia_scada}'")
-print(f"Erro médio absoluto - Método (a) TODAYYIELD vs {col_energia_scada}: {df_val_scada['DIF_A_VS_SCADA_PCT'].abs().mean():.2f}%")
-print(f"Erro médio absoluto - Método (b) Potência*5min vs {col_energia_scada}: {df_val_scada['DIF_B_VS_SCADA_PCT'].abs().mean():.2f}%")
-print(f"Diferença média absoluta - PR Calculado vs PLANTPR (SCADA): {df_val_scada['DIF_PR_ABS'].abs().mean():.4f}")
+print("\n=== 3.4 VALIDAÇÃO CRUZADA CONTRA O SCADA " "(ENERGIA E PR DIÁRIO) ===")
+print(f"Potência instalada total estimada da usina: "f"{potencia_total_usina_kwp:.2f} kWp")
+print(f"Coluna de energia do SCADA comparada: "f"'{col_energia_scada}'")
+print(f"Erro médio absoluto - Método (a) TODAYYIELD vs SCADA: "f"{df_val_scada['DIF_A_VS_SCADA_PCT'].abs().mean():.2f}%")
+print(f"Erro médio absoluto - Método (b) Potência*5min vs SCADA: "f"{df_val_scada['DIF_B_VS_SCADA_PCT'].abs().mean():.2f}%")
+print(f"Diferença média absoluta - PR Calculado vs PLANTPR (SCADA): "f"{df_val_scada['DIF_PR_ABS'].abs().mean():.4f}")
 print("\nAmostra dos 5 primeiros dias da validação SCADA:")
-print(df_val_scada[['DATA', col_energia_scada, 'ENERGIA_A_TODAYYIELD_KWH', 'ENERGIA_B_POTENCIA_KWH', 'PLANTPR', 'PR_CALCULADO']].head().to_string(index=False))
+print(df_val_scada[['DATA',col_energia_scada,'ENERGIA_SCADA_KWH','ENERGIA_A_TODAYYIELD_KWH',
+            'ENERGIA_B_POTENCIA_KWH','HSP_POA_KWH_M2','PLANTPR','PR_CALCULADO']].head().to_string(index=False))
+
+# ------------------------------------------------------------------------------
+# Verificações de consistência
+# ------------------------------------------------------------------------------
+
+assert not df_val_scada.empty, ("A validação SCADA não gerou registros. "
+    "Verifique as datas e os merges.")
+assert (df_val_scada['ENERGIA_SCADA_KWH'] >= 0).all(), "Foram encontrados valores negativos na energia SCADA."
+print(f"\nDias utilizados na validação: {len(df_val_scada)}")
 
 
 #===============================================================================
@@ -719,13 +834,29 @@ eixo.set_title('26/10: PR Horário de Todos os 20 Inversores')
 eixo.legend(ncol=2, fontsize=8, frameon=False, bbox_to_anchor=(1.01, 1), loc='upper left')
 eixo.grid(alpha=0.25)
 eixo.spines[['top', 'right']].set_visible(False)
-
 figura.tight_layout()
 figura.savefig('fase4_pr_todos_20_cores.png', dpi=150)
 #plt.close(figura)
 abaixo_070 = dia_escolhido[dia_escolhido['pr_intervalo'] < 0.70]['INV_CURTO'].value_counts()
 print("Inversores com PR < 0.70 no dia 26/10:\n", abaixo_070)
 
+#-----------------------------------------------------------------------------------------
+# ## 4.6 Diagnóstico de falhas de isolamento (< 20 kΩ) por inversor
+#-----------------------------------------------------------------------------------------
+
+falhas_isolamento = df_integrado[df_integrado['ARRAYINSULATIONRESISTANCE'] < 20].copy()
+
+resumo_isolamento = falhas_isolamento.groupby('PSKEY').agg(
+    ocorrencias=('ARRAYINSULATIONRESISTANCE', 'count'),
+    min_kohm=('ARRAYINSULATIONRESISTANCE', 'min'),
+    media_kohm=('ARRAYINSULATIONRESISTANCE', 'mean'),
+    potencia_media_w=('TOTALACTIVEPOWER', 'mean'),
+    primeiro_registro=('DEVICETIME', 'min'),
+    ultimo_registro=('DEVICETIME', 'max')
+).sort_values('ocorrencias', ascending=False)
+
+print("=== INVERSORES COM RESISTÊNCIA DE ISOLAMENTO < 20 kΩ ===")
+print(resumo_isolamento.round(2).to_string())
 
 # ==============================================================================
 # FASE 5: REGRESSÃO — MODELO DE GERAÇÃO ESPERADA
@@ -746,7 +877,8 @@ print("Inversores com PR < 0.70 no dia 26/10:\n", abaixo_070)
 # `StandardScaler()` dentro de `make_pipeline` exclusivamente para o `KNeighborsRegressor`, 
 # evitando vazamento de escala do conjunto de teste.
 
-# 5.1 Filtro estrito: intervalos diurnos (>= 200 W/m²) saudáveis (baixa_performance == 0)
+# 5.1 Filtro estrito: intervalos diurnos (>= 200 W/m²) saudáveis (baixa_performance == 0) e 
+#     separando o clima e potencia ativa em treino e teste (80/20) para regressão.
 usina_saudavel = df_sol[df_sol['baixa_performance'] == 0].copy()
 
 colunas_clima = [
@@ -783,7 +915,9 @@ def medir_regressor(nome, modelo):
         'r2_teste': r2_score(potencia_teste, previsto_teste)
     }
 
-linhas_regressao = []
+linhas_regressao = [
+    medir_regressor('baseline (media)', DummyRegressor(strategy='mean'))
+]
 for quantidade_vizinhos in [1, 3, 9, 15, 25]:
     linhas_regressao.append(medir_regressor(
         f'knn K={quantidade_vizinhos}',
@@ -840,172 +974,280 @@ print(f"Energia perdida média por intervalo anômalo: {energia_perdida_media_in
 # ==============================================================================
 # FASE 6: CLASSIFICAÇÃO — DETECTOR DE BAIXA PERFORMANCE
 # ==============================================================================
+# * Base diurna completa (df_sol, irradiância >= 200 W/m²): Uso de todos os intervalos
+#   diurnos (normais 0 e anômalos 1) para distinguir ambas as classes em operação solar.
+# * Proteção contra vazamento de dados (colunas_proibidas): Exclusão explícita de
+#   potencia_ativa_kw, pr_intervalo e TOTALDCPOWER, pois carregam ou calculam
+#   diretamente o alvo (pr_intervalo < 0,70). Mantém-se clima, hora, potência nominal
+#   e telemetria auxiliar do inversor (MPPT1VOLTAGE, INTERNALAIRTEMPERATURE).
+# * Codificação categórica (OneHotEncoder): Conversão do identificador do inversor
+#   (PSKEY) em colunas binárias (INV_*) sem ordem numérica artificial.
+# * Divisão estratificada (test_size=0.20, stratify=y_clf) e balanceamento restrito
+#   ao treino: Subamostragem aleatória (RandomUnderSampler) aplicada somente em
+#   X_treino e y_treino; métricas de treino avaliadas sobre os dados originais
+#   (antes do balanceamento) e teste mantido 100% intacto.
+# * Escalonamento seletivo (ColumnTransformer): Padronização (StandardScaler) aplicada
+#   apenas às variáveis contínuas no pipeline do KNN, mantendo as colunas binárias
+#   (INV_*) intactas em 0 e 1, enquanto a Árvore de Decisão opera sem escalonamento.
 
-# * **Base diurna completa (`df_sol`, irradiância >= 200 W/m²):** Uso de todos os 
-# intervalos diurnos (normais `0` e anômalos `1`), pois o detector precisa aprender a 
-# distinguir ambas as classes em operação solar.
-# * **Proteção contra vazamento de dados (`colunas_proibidas`):** Exclusão explícita de 
-# `potencia_ativa_kw`, `pr_intervalo` e `TOTALDCPOWER`, mantendo apenas variáveis 
-# climáticas, temporais, nominais (`potencia_instalada_kwp`) e telemetria auxiliar 
-# (`MPPT1VOLTAGE`, `INTERNALAIRTEMPERATURE`). Como `baixa_performance` é definida por 
-# `pr_intervalo < 0,70`, manter a potência ou o PR permitiria ao modelo deduzir a resposta 
-# pela própria fórmula do alvo.
-# * **Divisão estratificada (`test_size=0.20`, `stratify=rotulos`, `random_state=42`):
-# ** Garantia de que a proporção da classe minoritária (`baixa_performance == 1`) seja 
-# idêntica no treino e no teste.
-# * **Tratamento de desbalanceamento restrito ao treino (`upsample` da classe minoritária):
-# ** Reamostragem com reposição apenas sobre `atributos_treino` e `rotulos_treino`, 
-# mantendo `atributos_teste` intacto para uma avaliação realista.
+# ## 6.1 Preparação das Features e Divisão Estratificada
+#
+# * **Variáveis contínuas (`colunas_continuas`):** Leituras climáticas, térmicas,
+#   elétricas (`MPPT1VOLTAGE`), hora decimal e potência instalada.
+# * **Codificação categórica (`OneHotEncoder`):** Transformação do identificador
+#   do inversor (`PSKEY`) em colunas binárias (`INV_*`), preservando a
+#   identidade de cada equipamento sem introduzir ordem artificial.
+# * **Separação 80/20 estratificada (`stratify=y`):** Mantém o conjunto de teste
+#   100% intacto com a proporção real da usina (~8,23% de baixa performance).
 
 
-# 6.1 Separação de atributos e rótulo sem vazamento
-colunas_preditoras = [
+
+colunas_continuas = [
     'SLOPETRANSIENTIRRADIATION', 'TRANSIENTHORIZONTALIRRADIATION',
     'AMBIENTTEMPERATURE', 'TEMPPVMODULE', 'WINDSPEED',
     'INTERNALAIRTEMPERATURE', 'MPPT1VOLTAGE',
     'hora_decimal', 'potencia_instalada_kwp'
 ]
-colunas_proibidas = ['potencia_ativa_kw', 'pr_intervalo', 'TOTALDCPOWER']
-alvo_classe = 'baixa_performance'
 
-atributos = df_sol[colunas_preditoras]
-rotulos = df_sol[alvo_classe]
+ohe = OneHotEncoder(sparse_output=False, handle_unknown='ignore')
+matriz_inv = ohe.fit_transform(df_sol[['PSKEY']])
+colunas_inv = [f"INV_{cat}" for cat in ohe.categories_[0]]
 
-atributos_treino, atributos_teste, rotulos_treino, rotulos_teste = train_test_split(
-    atributos, rotulos, test_size=0.20, random_state=42, stratify=rotulos
+X_clf = pd.concat(
+    [
+        df_sol[colunas_continuas].reset_index(drop=True),
+        pd.DataFrame(matriz_inv, columns=colunas_inv)
+    ],
+    axis=1
+)
+y_clf = df_sol['baixa_performance'].reset_index(drop=True)
+
+X_treino, X_teste, y_treino, y_teste = train_test_split(
+    X_clf, y_clf, test_size=0.20, stratify=y_clf, random_state=42
 )
 
-# Balanceamento (oversampling da classe minoritária) exclusivamente no conjunto de treino
-treino_completo = atributos_treino.copy()
-treino_completo[alvo_classe] = rotulos_treino
-
-classe_maioritaria = treino_completo[treino_completo[alvo_classe] == 0]
-classe_minoritaria = treino_completo[treino_completo[alvo_classe] == 1]
-
-classe_minoritaria_balanceada = resample(
-    classe_minoritaria,
-    replace=True,
-    n_samples=len(classe_maioritaria),
-    random_state=42
-)
-
-treino_balanceado = pd.concat([classe_maioritaria, classe_minoritaria_balanceada])
-atributos_treino_bal = treino_balanceado[colunas_preditoras]
-rotulos_treino_bal = treino_balanceado[alvo_classe]
-
-print(f"Proporção classe 1 no teste (intacto): {rotulos_teste.mean():.2%}")
-print(f"Proporção classe 1 no treino balanceado: {rotulos_treino_bal.mean():.2%}")
-
-# ## 6.2 Otimização de Hiperparâmetros e Curva Treino × Teste (`F1` da Classe 1)
+# ## 6.2 Balanceamento Exclusivamente no Treino (`RandomUnderSampler`)
 #
-# * **Régua de referência (`DummyClassifier(strategy='most_frequent')`):
-# ** Inclusão do detector preguiçoso para demonstrar por que a acurácia isolada engana 
-# em bases desbalanceadas.
-# * **Encapsulamento do `StandardScaler` via `make_pipeline` no KNN:** Padronização 
-# aplicada exclusivamente nos modelos baseados em distância (`KNeighborsClassifier`), 
-# evitando que a escala da irradiância (centenas de W/m²) domine variáveis como 
-# temperatura e hora.
-# * **Varredura de complexidade (`max_depth` e `n_neighbors`) pelo `F1-Score` da 
-# classe 1:** Avaliação em treino e teste para detectar superajuste (`max_depth=None` e 
-# `n_neighbors=1`) e selecionar o ponto de equilíbrio antes da avaliação detalhada.
+# * **Subamostragem aleatória (`RandomUnderSampler`):** Aplicada estritamente em
+#   `X_treino` e `y_treino` para equilibrar as classes em 50%/50% sem criar
+#   registros sintéticos intermediários nas colunas binárias de inversores e
+#   sem qualquer vazamento para `X_teste`.
+
+rus = RandomUnderSampler(random_state=42)
+X_treino_bal, y_treino_bal = rus.fit_resample(X_treino, y_treino)
+
+print(f"\nProporção classe 1 no teste (intacto): {y_teste.mean()*100:.2f}%")
+print(f"Proporção classe 1 no treino balanceado (RUS): {y_treino_bal.mean()*100:.2f}% ({len(y_treino_bal)} amostras)")
+
+# ## 6.3 Pré-processamento Restrito às Contínuas (`ColumnTransformer`) e Otimização
+#
+# * **Escalonamento seletivo (`ColumnTransformer`):** Aplica `StandardScaler`
+#   apenas em `colunas_continuas`, mantendo as variáveis binárias (`INV_*`) em
+#   `0` e `1` via `remainder='passthrough'` para não distorcer as distâncias do KNN.
+# * **Árvore sem escalonamento:** Treinada diretamente nos valores físicos originais
+#   para manter os limiares legíveis (`MPPT1VOLTAGE`, `TEMPPVMODULE`, `WINDSPEED`).
+# * **Diagnóstico de overfitting:** Avaliação simultânea no treino original
+#   (`X_treino`) e no teste intacto (`X_teste`) variando `max_depth` e `n_neighbors`.
+
+preprocessador_knn = ColumnTransformer(
+    transformers=[
+        ('num', StandardScaler(), colunas_continuas)
+    ],
+    remainder='passthrough'
+)
 
 linhas_curva_clf = []
 
-for profundidade in [2, 4, 6, 8, 12, None]:
-    arvore = DecisionTreeClassifier(max_depth=profundidade, random_state=42)
-    arvore.fit(atributos_treino_bal, rotulos_treino_bal)
+for prof in [2, 4, 6, 8, 12, None]:
+    clf_arv = DecisionTreeClassifier(max_depth=prof, random_state=42)
+    clf_arv.fit(X_treino_bal, y_treino_bal)
+    pred_tr = clf_arv.predict(X_treino)
+    pred_te = clf_arv.predict(X_teste)
     linhas_curva_clf.append({
         'modelo': 'arvore',
-        'parametro': f'max_depth={profundidade}',
-        'f1_treino': f1_score(rotulos_treino_bal, arvore.predict(atributos_treino_bal)),
-        'f1_teste': f1_score(rotulos_teste, arvore.predict(atributos_teste))
+        'parametro': f'max_depth={prof}',
+        'precisao_treino': precision_score(y_treino, pred_tr, zero_division=0),
+        'recall_treino': recall_score(y_treino, pred_tr, zero_division=0),
+        'f1_treino': f1_score(y_treino, pred_tr, zero_division=0),
+        'precisao_teste': precision_score(y_teste, pred_te, zero_division=0),
+        'recall_teste': recall_score(y_teste, pred_te, zero_division=0),
+        'f1_teste': f1_score(y_teste, pred_te, zero_division=0),
+        'diferenca_overfit': f1_score(y_treino, pred_tr, zero_division=0) - f1_score(y_teste, pred_te, zero_division=0)
     })
 
-for quantidade_vizinhos in [1, 3, 5, 9, 15, 31]:
-    knn = make_pipeline(StandardScaler(), KNeighborsClassifier(n_neighbors=quantidade_vizinhos, n_jobs=-1))
-    knn.fit(atributos_treino_bal, rotulos_treino_bal)
+for k in [1, 3, 5, 9, 15, 31]:
+    clf_knn = make_pipeline(preprocessador_knn, KNeighborsClassifier(n_neighbors=k, n_jobs=-1))
+    clf_knn.fit(X_treino_bal, y_treino_bal)
+    pred_tr = clf_knn.predict(X_treino)
+    pred_te = clf_knn.predict(X_teste)
     linhas_curva_clf.append({
         'modelo': 'knn',
-        'parametro': f'n_neighbors={quantidade_vizinhos}',
-        'f1_treino': f1_score(rotulos_treino_bal, knn.predict(atributos_treino_bal)),
-        'f1_teste': f1_score(rotulos_teste, knn.predict(atributos_teste))
+        'parametro': f'n_neighbors={k}',
+        'precisao_treino': precision_score(y_treino, pred_tr, zero_division=0),
+        'recall_treino': recall_score(y_treino, pred_tr, zero_division=0),
+        'f1_treino': f1_score(y_treino, pred_tr, zero_division=0),
+        'precisao_teste': precision_score(y_teste, pred_te, zero_division=0),
+        'recall_teste': recall_score(y_teste, pred_te, zero_division=0),
+        'f1_teste': f1_score(y_teste, pred_te, zero_division=0),
+        'diferenca_overfit': f1_score(y_treino, pred_tr, zero_division=0) - f1_score(y_teste, pred_te, zero_division=0)
     })
 
-curva_classificacao = pd.DataFrame(linhas_curva_clf)
-curva_classificacao['diferenca_overfit'] = curva_classificacao['f1_treino'] - curva_classificacao['f1_teste']
-print("\nCurva de Otimização Treino vs. Teste (F1 Classe 1):")
-print(curva_classificacao.round(4).to_string(index=False))
+df_curva_clf = pd.DataFrame(linhas_curva_clf)
+print("\nCurva de Otimização Treino (Original) vs. Teste (Classe 1):")
+print(df_curva_clf.round(2).to_string(index=False))
 
-# ## 6.3 Comparação Final, Matrizes de Confusão e Interpretabilidade da Árvore
+# ## 6.4 Comparação Final dos Modelos Candidatos no Conjunto de Teste
 #
-# * **Confronto direto entre `baseline`, `KNN` e `Árvore` no mesmo conjunto de teste:** Consolidação de `acuracia`, `precisao_1`, `recall_1`, `f1_teste`, `alarmes_falsos` (`FP`) e `falhas_perdidas` (`FN`) para fundamentar a decisão técnica e de negócio.
-# * **Visualização pareada das matrizes de confusão (`fase6_matrizes_confusao.png`):** Uso de `ConfusionMatrixDisplay.from_predictions` lado a lado para comparar o padrão de erros entre KNN e Árvore de Decisão.
-# * **Extração de regras legíveis e importância de atributos (`export_text` e `feature_importances_`):** Inspeção das condições físicas aprendidas pela árvore para validar a coerência operacional dos alertas.
+# * **Modelos avaliados:** `DummyClassifier (most_frequent)` como piso de
+#   referência, `KNN (K=5)` com `ColumnTransformer` e `Árvore (max_depth=8)`.
 
-modelo_baseline = DummyClassifier(strategy='most_frequent').fit(atributos_treino, rotulos_treino)
-modelo_knn = make_pipeline(StandardScaler(), KNeighborsClassifier(n_neighbors=5, n_jobs=-1)).fit(
-    atributos_treino_bal, rotulos_treino_bal
-)
-modelo_arvore = DecisionTreeClassifier(max_depth=8, random_state=42).fit(
-    atributos_treino_bal, rotulos_treino_bal
-)
 
-finalistas_clf = {
-    'Baseline (Most Frequent)': modelo_baseline,
-    'KNN (K=5, Padronizado)': modelo_knn,
-    'Árvore (max_depth=8)': modelo_arvore
-}
 
-linhas_quadro_clf = []
-for nome_modelo, modelo in finalistas_clf.items():
-    previsto_teste = modelo.predict(atributos_teste)
-    tn, fp, fn, tp = confusion_matrix(rotulos_teste, previsto_teste, labels=[0, 1]).ravel()
-    linhas_quadro_clf.append({
-        'modelo': nome_modelo,
-        'acuracia': (tn + tp) / (tn + fp + fn + tp),
-        'precisao_1': precision_score(rotulos_teste, previsto_teste, zero_division=0),
-        'recall_1': recall_score(rotulos_teste, previsto_teste, zero_division=0),
-        'f1_teste': f1_score(rotulos_teste, previsto_teste, zero_division=0),
-        'VN': tn,
+baseline_clf = DummyClassifier(strategy='most_frequent', random_state=42)
+baseline_clf.fit(X_treino_bal, y_treino_bal)
+
+knn_final = make_pipeline(preprocessador_knn, KNeighborsClassifier(n_neighbors=5, n_jobs=-1))
+knn_final.fit(X_treino_bal, y_treino_bal)
+
+arvore_final = DecisionTreeClassifier(max_depth=8, random_state=42)
+arvore_final.fit(X_treino_bal, y_treino_bal)
+
+candidatos_clf = [
+    ('Baseline (Most Frequent)', baseline_clf),
+    ('KNN (K=5, Padronizado)', knn_final),
+    ('Árvore (max_depth=8)', arvore_final)
+]
+
+resumo_clf = []
+for nome_mod, mod in candidatos_clf:
+    y_pred = mod.predict(X_teste)
+    vn, fp, fn, vp = confusion_matrix(y_teste, y_pred).ravel()
+    resumo_clf.append({
+        'modelo': nome_mod,
+        'acuracia': accuracy_score(y_teste, y_pred),
+        'precisao_1': precision_score(y_teste, y_pred, zero_division=0),
+        'recall_1': recall_score(y_teste, y_pred, zero_division=0),
+        'f1_teste': f1_score(y_teste, y_pred, zero_division=0),
+        'VN': vn,
         'FP (alarmes_falsos)': fp,
         'FN (falhas_perdidas)': fn,
-        'VP': tp
+        'VP': vp
     })
 
-tabela_final_classificacao = pd.DataFrame(linhas_quadro_clf)
+df_resumo_clf = pd.DataFrame(resumo_clf)
 print("\nQuadro Comparativo Final dos Classificadores (Teste):")
-print(tabela_final_classificacao.round(4).to_string(index=False))
+print(df_resumo_clf.round(2).to_string(index=False))
 
-# Gráfico das Matrizes de Confusão lado a lado
-previsoes_knn = modelo_knn.predict(atributos_teste)
-previsoes_arvore = modelo_arvore.predict(atributos_teste)
+# Aliases para compatibilidade com os relatórios, gráficos e Fase 7 abaixo
+rotulos_treino = y_treino
+rotulos_teste = y_teste
+atributos_treino = X_treino
+atributos_teste = X_teste
 
-figura, eixos = plt.subplots(1, 2, figsize=(11, 4.5))
-for eixo, (titulo_clf, preds) in zip(
-    eixos, [('KNN (K=5)', previsoes_knn), ('Árvore (max_depth=8)', previsoes_arvore)]
+modelo_baseline_clf = baseline_clf
+modelo_knn_clf = knn_final
+modelo_arvore_clf = arvore_final
+
+previsoes_baseline = baseline_clf.predict(X_teste)
+previsoes_knn = knn_final.predict(X_teste)
+previsoes_arvore = arvore_final.predict(X_teste)
+tabela_final_classificacao = df_resumo_clf.copy()
+
+# 6.5 Matrizes de Confusão dos Modelos Finalistas (Conjunto de Teste)
+figura, eixos = plt.subplots(1, 2, figsize=(12, 4.8))
+for eixo, (titulo, predicoes) in zip(
+    eixos,
+    [('KNN (K=5, Padronizado)', previsoes_knn), ('Árvore (max_depth=8)', previsoes_arvore)]
 ):
     ConfusionMatrixDisplay.from_predictions(
-        rotulos_teste, preds, labels=[0, 1],
+        rotulos_teste, predicoes,
         display_labels=['Normal (0)', 'Baixa Perf (1)'],
         cmap='Blues', colorbar=False, ax=eixo
     )
-    eixo.set_title(titulo_clf)
+    eixo.set_title(titulo)
     eixo.set_xlabel('Previsto')
     eixo.set_ylabel('Real')
 
 figura.tight_layout()
-figura.savefig('fase6_matrizes_confusao.png', dpi=150)
+figura.savefig('fase6_matrizes_confusao.png', dpi=150, bbox_inches='tight')
 #plt.show()
 
-# Interpretabilidade: Importância das variáveis e primeiras regras da Árvore
-importancias_clf = pd.Series(
-    modelo_arvore.feature_importances_, index=colunas_preditoras
-).sort_values(ascending=False)
-print("\nImportância das Variáveis na Árvore de Classificação:")
-print(importancias_clf.round(4).to_string())
+# ==============================================================================
+# FASE 7: AVALIAÇÃO DE NEGÓCIO — CUSTOS ASSIMÉTRICOS E VEREDITO FINAL
+# ==============================================================================
+# * Classification Report completo dos finalistas (KNN e Árvore) no conjunto de teste.
+# * Premissa oficial do projeto: Custo de triagem de um Falso Positivo = R$ 0,60 por
+#   intervalo alertado à toa; Custo de um Falso Negativo = custo_medio_fn (estimado
+#   pelo modelo de regressão na Fase 5 × R$ 0,50/kWh).
+# * Análise de sensibilidade (R$ 0,30, R$ 0,60 e R$ 1,20) e gráfico de composição de
+#   custos (fase7_custo_operacional.png) para fundamentar a decisão de implantação.
 
-arvore_legivel = DecisionTreeClassifier(max_depth=3, random_state=42).fit(
-    atributos_treino_bal, rotulos_treino_bal
+# 7.1 Classification Report completo para os dois melhores classificadores
+print("\n=== CLASSIFICATION REPORT — KNN (K=5, Padronizado) ===")
+print(classification_report(rotulos_teste, previsoes_knn, target_names=['Normal (0)', 'Baixa Perf (1)']))
+
+print("=== CLASSIFICATION REPORT — ÁRVORE DE DECISÃO (max_depth=8) ===")
+print(classification_report(rotulos_teste, previsoes_arvore, target_names=['Normal (0)', 'Baixa Perf (1)']))
+
+# 7.2 Cálculo do custo operacional no teste (premissa oficial: FP = R$ 0,60)
+custo_fp_base = 0.60
+
+quadro_negocio = tabela_final_classificacao[[
+    'modelo', 'precisao_1', 'recall_1', 'f1_teste', 'FP (alarmes_falsos)', 'FN (falhas_perdidas)'
+]].copy()
+
+quadro_negocio['custo_fp_reais'] = quadro_negocio['FP (alarmes_falsos)'] * custo_fp_base
+quadro_negocio['custo_fn_reais'] = quadro_negocio['FN (falhas_perdidas)'] * custo_medio_fn
+quadro_negocio['custo_total_reais'] = quadro_negocio['custo_fp_reais'] + quadro_negocio['custo_fn_reais']
+
+custo_baseline = quadro_negocio.loc[
+    quadro_negocio['modelo'] == 'Baseline (Most Frequent)', 'custo_total_reais'
+].values[0]
+quadro_negocio['economia_vs_baseline_reais'] = custo_baseline - quadro_negocio['custo_total_reais']
+
+print(f"\nAvaliação Financeira no Conjunto de Teste (Custo FP = R$ {custo_fp_base:.2f} | Custo FN = R$ {custo_medio_fn:.2f}):")
+print(quadro_negocio.round(2).to_string(index=False))
+
+# 7.3 Análise de sensibilidade para diferentes custos de triagem de alarme falso (custo_fp)
+linhas_sensibilidade = []
+for custo_fp in [0.30, 0.60, 1.20]:
+    for _, linha in tabela_final_classificacao.iterrows():
+        custo_tot = linha['FP (alarmes_falsos)'] * custo_fp + linha['FN (falhas_perdidas)'] * custo_medio_fn
+        linhas_sensibilidade.append({
+            'custo_fp_unitario': f'R$ {custo_fp:.2f}',
+            'modelo': linha['modelo'],
+            'custo_total_teste': custo_tot
+        })
+
+tabela_sensibilidade = pd.DataFrame(linhas_sensibilidade).pivot(
+    index='modelo', columns='custo_fp_unitario', values='custo_total_teste'
 )
-print("\nPrimeiras Regras de Decisão (Profundidade 3):")
-print(export_text(arvore_legivel, feature_names=colunas_preditoras))
+print("\nAnálise de Sensibilidade — Custo Total no Teste por Custo Unitário de Alarme Falso (FP):")
+print(tabela_sensibilidade.round(2).to_string())
+
+# 7.4 Gráfico comparativo de composição de custos (FP vs. FN)
+figura, eixo = plt.subplots(figsize=(9, 4.8))
+modelos_nomes = quadro_negocio['modelo']
+x_pos = np.arange(len(modelos_nomes))
+
+barras_fp = eixo.bar(x_pos, quadro_negocio['custo_fp_reais'], width=0.5, label='Custo Alarmes Falsos (FP)', color='#6c757d')
+barras_fn = eixo.bar(
+    x_pos, quadro_negocio['custo_fn_reais'], width=0.5,
+    bottom=quadro_negocio['custo_fp_reais'], label='Custo Falhas Perdidas (FN)', color='#d9534f'
+)
+
+for idx, total in enumerate(quadro_negocio['custo_total_reais']):
+    eixo.text(idx, total + 25, f'Total: R$ {total:,.2f}', ha='center', va='bottom', fontweight='bold', fontsize=9)
+
+eixo.set_xticks(x_pos)
+eixo.set_xticklabels(modelos_nomes)
+eixo.set_ylabel('Custo Total no Conjunto de Teste (R$)')
+eixo.set_title('Composição de Custos Operacionais: Alarmes Falsos (FP) vs. Falhas Perdidas (FN)')
+eixo.set_ylim(0, quadro_negocio['custo_total_reais'].max() * 1.18)
+eixo.legend(frameon=False)
+eixo.grid(axis='y', alpha=0.25)
+eixo.spines[['top', 'right']].set_visible(False)
+
+figura.tight_layout()
+figura.savefig('fase7_custo_operacional.png', dpi=150)
+#plt.show()

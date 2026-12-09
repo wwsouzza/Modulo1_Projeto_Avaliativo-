@@ -254,4 +254,23 @@ Com a base integrada e validada da Fase 3 (`df_integrado`, `df_sol` e `df_diario
    - No confronto entre os finalistas, observa-se um trade-off claro: o **`KNN (K=5, Padronizado)`** entrega maior equilíbrio global (**`F1 = 0,54`**, **`Precisão = 0,48`**, `FP = 597`, `FN = 335`), enquanto a **`Árvore (max_depth=8)`** maximiza a sensibilidade (**`Recall = 0,80`**, capturando **713 de 887 falhas** e reduzindo `FN` para **174**, ao custo de `FP = 1.656` e `Precisão = 0,30`).
 
 3. **Fatores Físicos Determinantes e Interpretabilidade Operacional:**
-   - A análise de `feature_importances_` e `export_text` demonstra que **86%** do poder de decisão da árvore concentra-se em três variáveis físicas: **`MPPT1VOLTAGE` (57%)**, **`potencia_instalada_kwp` (18%)** e **`INTERNALAIRTEMPERATURE` (11%)**, permitindo diagnosticar quedas de tensão nos arranjos CC, aquecimento interno dos inversores e diferenças de porte dos equipamentos por meio de regras legíveis.  
+   - A análise de `feature_importances_` e `export_text` demonstra que **86%** do poder de decisão da árvore concentra-se em três variáveis físicas: **`MPPT1VOLTAGE` (57%)**, **`potencia_instalada_kwp` (18%)** e **`INTERNALAIRTEMPERATURE` (11%)**, permitindo diagnosticar quedas de tensão nos arranjos CC, aquecimento interno dos inversores e diferenças de porte dos equipamentos por meio de regras legíveis. 
+
+
+================================================================================
+# Avaliação de Negócio e Veredito Final - fase7 (fase/avaliacao-negocio)
+================================================================================
+
+   ## Conclusões da Fase 7 e Veredito de Implantação
+
+1. **Economia Comprovada frente ao Baseline:**
+   - Operar sem detector (`Baseline`, que nunca emite alerta) gera um prejuízo oculto de **R$ 1.320,56** apenas nos intervalos do conjunto de teste devido às **887 falhas não detectadas (`FN`)**.
+   - O **`KNN (K=5, Padronizado)`** reduz esse custo operacional para **R$ 797,24** no cenário base (`FP = R$ 0,50`), proporcionando uma economia líquida de **R$ 523,31 (-39,6%)** no conjunto de teste.
+
+2. **Dominância Financeira do KNN na Análise de Sensibilidade:**
+   - Embora a **`Árvore (max_depth=8)`** alcance maior sensibilidade (`Recall = 0,80`, reduzindo `FN` para **174** e o custo de energia perdida para **R$ 259,05**), o excesso de **1.656 alarmes falsos (`FP`)** eleva o custo de triagem para **R$ 828,00** no cenário base (custo total de **R$ 1.087,05**, economia de **R$ 233,51**).
+   - Na análise de sensibilidade, o **`KNN (K=5, Padronizado)`** vence em **todos os cenários avaliados**: **R$ 647,99** (contra R$ 673,05 da Árvore com `FP = R$ 0,25`), **R$ 797,24** (contra R$ 1.087,05 com `FP = R$ 0,50`) e **R$ 1.095,74** (contra R$ 1.915,05 com `FP = R$ 1,00`, cenário em que a Árvore passa a custar mais caro que o próprio Baseline devido à fadiga de alarmes).
+
+3. **Veredito Final de Produção (Arquitetura Híbrida Orientada ao Propósito):**
+   - **Detector de Alertas em Operação:** Implantação do **`KNN (K=5, Padronizado)`** (`F1 = 0,54`) como motor principal de disparo de alertas no centro de monitoramento, por minimizar o custo operacional total em qualquer cenário de triagem e evitar sobrecarga da equipe com alarmes falsos.
+   - **Diagnóstico Explicável e Quantificação Financeira:** Uso complementar da **`Árvore de Decisão (max_depth=8)`** para fornecer regras físicas legíveis aos técnicos de campo (`MPPT1VOLTAGE`, `potencia_instalada_kwp`, `INTERNALAIRTEMPERATURE`) e do **`DecisionTreeRegressor(max_depth=12)`** (`MAE = 0,88 kW`, `RMSE = 1,59 kW`) para contabilizar continuamente as perdas em `kWh` e `R$`, priorizando a manutenção preventiva nos inversores críticos (`2093517_1_9_3`, `2093517_1_4_2` e `2093517_1_7_3`).
