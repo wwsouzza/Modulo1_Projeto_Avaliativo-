@@ -330,16 +330,38 @@ df_meteo['TEMPPVMODULE'] = df_meteo['TEMPPVMODULE'].fillna(df_meteo['AMBIENTTEMP
 df_meteo['WINDSPEED'] = df_meteo['WINDSPEED'].fillna(df_meteo['WINDSPEED'].median())
 df_meteo[cols_interp_meteo] = df_meteo[cols_interp_meteo].bfill().ffill()
 
-# B) Inversores: reconstrução da potência ativa via variação do contador TODAYYIELD (5 min = 1/12 h)
-#    - A potência ativa ausente/corrompida foi reconstruída fisicamente pela
-#      variação do contador acumulado TODAYYIELD (delta_Wh * 12, pois 5 min = 1/12 h),
-#      com fallback em TOTALDCPOWER * 0.98 (eficiência típica) na primeira leitura do dia.
+# B) Inversores: reconstrução física da potência ativa pelo intervalo real (delta_t),
+#    verificação de resets do contador e rastreabilidade via ORIGEM_POTENCIA
+#    - P(W) = delta_Wh / delta_t(h), aplicada exclusivamente quando não há reset
+#      do contador (delta_wh >= 0) e a lacuna temporal é curta (<= 15 min = 0,25 h),
+#      evitando distorções em buracos longos de telemetria.
+#    - Lacunas longas (> 15 min) ou primeira leitura do dia utilizam fallback
+#      físico em TOTALDCPOWER * 0.98 (eficiência típica do inversor).
+#    - A coluna 'ORIGEM_POTENCIA' registra a procedência de cada dado
+#      ('original', 'reconstruida_todayyield', 'imputada_dc' ou 'ausente') para auditoria.
 df_inv['DIA'] = df_inv['DEVICETIME'].dt.date
-delta_wh = df_inv.groupby(['PSKEY', 'DIA'])['TODAYYIELD'].diff()
-potencia_reconstruida = (delta_wh * 12).clip(lower=0, upper=125000)
+df_inv['ORIGEM_POTENCIA'] = np.where(df_inv['TOTALACTIVEPOWER'].notna(), 'original', 'ausente')
 
-df_inv['TOTALACTIVEPOWER'] = df_inv['TOTALACTIVEPOWER'].fillna(potencia_reconstruida)
-df_inv['TOTALACTIVEPOWER'] = df_inv['TOTALACTIVEPOWER'].fillna(df_inv['TOTALDCPOWER'] * 0.98)
+dt_horas = df_inv.groupby(['PSKEY', 'DIA'])['DEVICETIME'].diff().dt.total_seconds() / 3600.0
+delta_wh = df_inv.groupby(['PSKEY', 'DIA'])['TODAYYIELD'].diff()
+
+mask_rec_valida = (
+    df_inv['TOTALACTIVEPOWER'].isna() &
+    (delta_wh >= 0) &
+    (dt_horas > 0) &
+    (dt_horas <= 0.25)
+)
+potencia_reconstruida = (delta_wh / dt_horas).clip(lower=0, upper=125000)
+
+df_inv.loc[mask_rec_valida, 'TOTALACTIVEPOWER'] = potencia_reconstruida[mask_rec_valida]
+df_inv.loc[mask_rec_valida, 'ORIGEM_POTENCIA'] = 'reconstruida_todayyield'
+
+mask_fallback = df_inv['TOTALACTIVEPOWER'].isna() & df_inv['TOTALDCPOWER'].notna()
+df_inv.loc[mask_fallback, 'TOTALACTIVEPOWER'] = (df_inv.loc[mask_fallback, 'TOTALDCPOWER'] * 0.98).clip(0, 125000)
+df_inv.loc[mask_fallback, 'ORIGEM_POTENCIA'] = 'imputada_dc'
+
+print("\n=== AUDITORIA DE ORIGEM DA POTÊNCIA ATIVA (FASE 2.5) ===")
+print(df_inv['ORIGEM_POTENCIA'].value_counts().to_string())
 
 # C) Demais variáveis contínuas dos inversores: interpolação dentro do mesmo inversor e dia
 #    - Demais variáveis contínuas foram interpoladas dentro do mesmo inversor e dia
