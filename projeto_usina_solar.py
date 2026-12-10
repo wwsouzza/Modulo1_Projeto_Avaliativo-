@@ -1012,36 +1012,25 @@ print(f"Energia perdida média por intervalo anômalo: {energia_perdida_media_in
 #   apenas às variáveis contínuas no pipeline do KNN, mantendo as colunas binárias
 #   (INV_*) intactas em 0 e 1, enquanto a Árvore de Decisão opera sem escalonamento.
 
-# ## 6.1 Preparação das Features e Divisão Estratificada
+## ## 6.1 Preparação das Features e Divisão Estratificada
 #
 # * **Variáveis contínuas (`colunas_continuas`):** Leituras climáticas, térmicas,
 #   elétricas (`MPPT1VOLTAGE`), hora decimal e potência instalada.
-# * **Codificação categórica (`OneHotEncoder`):** Transformação do identificador
-#   do inversor (`PSKEY`) em colunas binárias (`INV_*`), preservando a
-#   identidade de cada equipamento sem introduzir ordem artificial.
+# * **Variável categórica (`colunas_categoricas`):** Identificador do inversor
+#   (`PSKEY`) mantido em formato original até o split (sem `fit` pré-divisão),
+#   sendo codificado exclusivamente no treino dentro do pipeline da etapa 6.3.
 # * **Separação 80/20 estratificada (`stratify=y`):** Mantém o conjunto de teste
 #   100% intacto com a proporção real da usina (~8,23% de baixa performance).
-
-
-
 colunas_continuas = [
     'SLOPETRANSIENTIRRADIATION', 'TRANSIENTHORIZONTALIRRADIATION',
     'AMBIENTTEMPERATURE', 'TEMPPVMODULE', 'WINDSPEED',
     'INTERNALAIRTEMPERATURE', 'MPPT1VOLTAGE',
     'hora_decimal', 'potencia_instalada_kwp'
 ]
+colunas_categoricas = ['PSKEY']
 
-ohe = OneHotEncoder(sparse_output=False, handle_unknown='ignore')
-matriz_inv = ohe.fit_transform(df_sol[['PSKEY']])
-colunas_inv = [f"INV_{cat}" for cat in ohe.categories_[0]]
-
-X_clf = pd.concat(
-    [
-        df_sol[colunas_continuas].reset_index(drop=True),
-        pd.DataFrame(matriz_inv, columns=colunas_inv)
-    ],
-    axis=1
-)
+# Sem qualquer .fit() antes do split — elimina vazamento de categorias pré-divisão
+X_clf = df_sol[colunas_continuas + colunas_categoricas].reset_index(drop=True)
 y_clf = df_sol['baixa_performance'].reset_index(drop=True)
 
 X_treino, X_teste, y_treino, y_teste = train_test_split(
@@ -1061,27 +1050,32 @@ X_treino_bal, y_treino_bal = rus.fit_resample(X_treino, y_treino)
 print(f"\nProporção classe 1 no teste (intacto): {y_teste.mean()*100:.2f}%")
 print(f"Proporção classe 1 no treino balanceado (RUS): {y_treino_bal.mean()*100:.2f}% ({len(y_treino_bal)} amostras)")
 
-# ## 6.3 Pré-processamento Restrito às Contínuas (`ColumnTransformer`) e Otimização
+# ## 6.3 Pré-processamento Encapsulado (`ColumnTransformer`) e Otimização
 #
-# * **Escalonamento seletivo (`ColumnTransformer`):** Aplica `StandardScaler`
-#   apenas em `colunas_continuas`, mantendo as variáveis binárias (`INV_*`) em
-#   `0` e `1` via `remainder='passthrough'` para não distorcer as distâncias do KNN.
-# * **Árvore sem escalonamento:** Treinada diretamente nos valores físicos originais
-#   para manter os limiares legíveis (`MPPT1VOLTAGE`, `TEMPPVMODULE`, `WINDSPEED`).
+# * **Codificação e escalonamento exclusivamente no treino (`ColumnTransformer`):**
+#   Aplica `OneHotEncoder` em `PSKEY` e `StandardScaler` apenas em `colunas_continuas`
+#   (no KNN), ajustados somente dentro dos pipelines após o split para evitar
+#   qualquer vazamento de categorias ou escalas.
+# * **Árvore sem escalonamento:** Mantém as contínuas em escala física original
+#   (`passthrough`) e codifica `PSKEY` via `OneHotEncoder` dentro do pipeline.
 # * **Diagnóstico de overfitting:** Avaliação simultânea no treino original
 #   (`X_treino`) e no teste intacto (`X_teste`) variando `max_depth` e `n_neighbors`.
 
 preprocessador_knn = ColumnTransformer(
     transformers=[
-        ('num', StandardScaler(), colunas_continuas)
-    ],
-    remainder='passthrough'
-)
+        ('num', StandardScaler(), colunas_continuas),
+        ('cat', OneHotEncoder(sparse_output=False, handle_unknown='ignore'), colunas_categoricas)
+    ])
+preprocessador_arvore = ColumnTransformer(
+    transformers=[
+        ('num', 'passthrough', colunas_continuas),
+        ('cat', OneHotEncoder(sparse_output=False, handle_unknown='ignore'), colunas_categoricas)
+    ])
 
 linhas_curva_clf = []
 
 for prof in [2, 4, 6, 8, 12, None]:
-    clf_arv = DecisionTreeClassifier(max_depth=prof, random_state=42)
+    clf_arv = make_pipeline(preprocessador_arvore, DecisionTreeClassifier(max_depth=prof, random_state=42))
     clf_arv.fit(X_treino_bal, y_treino_bal)
     pred_tr = clf_arv.predict(X_treino)
     pred_te = clf_arv.predict(X_teste)
@@ -1131,7 +1125,7 @@ baseline_clf.fit(X_treino_bal, y_treino_bal)
 knn_final = make_pipeline(preprocessador_knn, KNeighborsClassifier(n_neighbors=5, n_jobs=-1))
 knn_final.fit(X_treino_bal, y_treino_bal)
 
-arvore_final = DecisionTreeClassifier(max_depth=8, random_state=42)
+arvore_final = make_pipeline(preprocessador_arvore, DecisionTreeClassifier(max_depth=8, random_state=42))
 arvore_final.fit(X_treino_bal, y_treino_bal)
 
 candidatos_clf = [
