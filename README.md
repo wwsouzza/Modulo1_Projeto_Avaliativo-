@@ -181,6 +181,12 @@ Três inversores respondem por **48,2% (R$ 3.184,35)** de todo o prejuízo mensa
 | KNN (K=5, Padronizado) | 0,95 | 0,63 | 0,99 | 0,77 | 9.374 | 515 | 10 | 877 |
 | **Árvore de Decisão (max_depth=8)** | **0,97** | **0,71** | **0,99** | **0,82** | **9.524** | **365** | **10** | **877** |
 
+#### Interpretabilidade do Modelo Campeão (Árvore de Decisão)
+
+Visualização dos primeiros níveis da **Árvore de Decisão (`max_depth=8`)**, ilustrando as regras de decisão baseadas nas condições meteorológicas e temporais para classificar eventos de baixa performance:
+
+![Árvore de Decisão - Fase 6](fase6_arvore_decisao.png)
+
 ---
 
 ### 4.5 Avaliação Financeira e Decisão de Negócio (Fase 7)
