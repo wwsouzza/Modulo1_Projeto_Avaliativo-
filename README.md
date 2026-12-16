@@ -32,7 +32,7 @@ Conforme diretrizes do repositório, os arquivos `.csv` brutos (~18 MB) não sã
 ### 2.2 Como Executar o Projeto
 1. Clone este repositório e posicione os três arquivos `.csv` na pasta raiz:
    ```bash
-   git clone https://github.com/wwsouzza/Modulo1_Projeto_Avaliativo-.git
+   git clone https://github.com/wwsouzza/Modulo1_Projeto_Avaliativo-
 
    cd Modulo1_Projeto_Avaliativo-
    ```
