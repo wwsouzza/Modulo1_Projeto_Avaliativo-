@@ -20,6 +20,7 @@ from sklearn.dummy import DummyRegressor
 from imblearn.under_sampling import RandomUnderSampler
 from sklearn.compose import ColumnTransformer
 from sklearn.preprocessing import OneHotEncoder
+from sklearn.tree import plot_tree
 
 
 # Configuração de parâmetros para visualização completo do describe
@@ -57,10 +58,12 @@ print("\n=== DIAGNÓSTICO 2: ESPAÇOS EM BRANCO (' ') LIDOS COMO TEXTO ===")
 # Conta quantos espaços em branco (' ') existem em cada tabela sem ser reconhecidos como nulos (NaN)
 espacos_meteo = (df_meteo_teste == ' ').sum().sum()
 espacos_inv = (df_inv_teste == ' ').sum().sum()
+espacos_dia = (df_diario_teste == ' ').sum().sum()
 
 print(f"Total de células com espaço em branco (' ') não detectadas como NaN:")
 print(f"  - Estação Meteorológica: {espacos_meteo} células (ex.: UUID = {repr(df_meteo_teste['UUID'].iloc[0])})")
 print(f"  - Inversores: {espacos_inv} células (ex.: UUID = {repr(df_inv_teste['UUID'].iloc[0])})")
+print(f"  - Usina diário: {espacos_dia} células")
 
 print("\n=== DIAGNÓSTICO 3: ORDENAÇÃO DECRESCENTE DAS DATAS ===")
 print(f"Usina Diário -> Primeira linha: {df_diario_teste['DATA'].iloc[0]} | Última linha: {df_diario_teste['DATA'].iloc[-1]}")
@@ -291,7 +294,7 @@ df_inv.loc[df_inv['INTERNALAIRTEMPERATURE'] > 150, 'INTERNALAIRTEMPERATURE'] = n
 df_meteo.loc[df_meteo['AMBIENTTEMPERATURE'] > 70, 'AMBIENTTEMPERATURE'] = np.nan
 df_meteo.loc[df_meteo['SLOPETRANSIENTIRRADIATION'] > 1500, 'SLOPETRANSIENTIRRADIATION'] = np.nan
 
-# 2) Ruído (offset) do piranômetro durante a noite (20h às 04h55 -> 0.0 W/m²)
+# 2) Ruído (offset) do sensor durante a noite (20h às 04h55 -> 0.0 W/m²)
 #    Leituras de irradiância entre 20h e 04h55 foram zeradas (0.0 W/m²) para eliminar
 #    o offset elétrico noturno do sensor.
 horas_meteo = df_meteo['DEVICETIME'].dt.hour
@@ -1011,6 +1014,7 @@ print(f"Energia perdida média por intervalo anômalo: {energia_perdida_media_in
 # * Escalonamento seletivo (ColumnTransformer): Padronização (StandardScaler) aplicada
 #   apenas às variáveis contínuas no pipeline do KNN, mantendo as colunas binárias
 #   (INV_*) intactas em 0 e 1, enquanto a Árvore de Decisão opera sem escalonamento.
+# * Visualização da arvore de decisão (DecisionTreeClassifier) com `max_depth=8`(Campeã)
 
 ## ## 6.1 Preparação das Features e Divisão Estratificada
 #
@@ -1187,6 +1191,29 @@ for eixo, (titulo, predicoes) in zip(
 figura.tight_layout()
 figura.savefig('fase6_matrizes_confusao.png', dpi=150, bbox_inches='tight')
 #plt.show()
+
+# Árvore de Decisão campeã (max_depth=8) sem escalonamento para manter as unidades físicas reais
+X_treino_arvore = preprocessador_arvore.fit_transform(X_treino)
+nomes_features_arvore = preprocessador_arvore.get_feature_names_out()
+
+modelo_arvore_campeao = DecisionTreeClassifier(max_depth=8, random_state=42).fit(X_treino_arvore, y_treino)
+print(export_text(modelo_arvore_campeao, feature_names=list(nomes_features_arvore)))
+
+# Plota os 3 primeiros níveis da árvore de profundidade 8 para visualização clara na apresentação
+figura, eixo = plt.subplots(figsize=(18, 8))
+plot_tree(
+    modelo_arvore_campeao,
+    max_depth=3,
+    feature_names=list(nomes_features_arvore),
+    class_names=["normal", "baixa_performance"],
+    filled=True,
+    rounded=True,
+    fontsize=9,
+    ax=eixo
+)
+figura.tight_layout()
+plt.savefig("fase6_arvore_decisao.png", dpi=150)
+#plt.close()
 
 # ==============================================================================
 # FASE 7: AVALIAÇÃO DE NEGÓCIO — CUSTOS ASSIMÉTRICOS E VEREDITO FINAL
