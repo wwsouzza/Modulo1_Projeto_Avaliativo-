@@ -508,8 +508,7 @@ assert not df_valido[cols_obrigatorias].isna().any().any(), "Erro: nulos na jane
 df_valido['baixa_performance'] = np.where(df_valido['pr_intervalo'] < 0.70, 1, 0)
 df_merged['baixa_performance'] = np.where(
     (df_merged['SLOPETRANSIENTIRRADIATION'] >= 200) & (df_merged['pr_intervalo'] < 0.70),
-    1,
-    0
+    1, 0
 )
 
 contagem_alvo = df_valido['baixa_performance'].value_counts().sort_index()
@@ -747,6 +746,20 @@ plt.tight_layout()
 plt.savefig('fase4_Matriz de Correlação de Pearson.png', dpi=150, bbox_inches='tight')
 #plt.show()
 
+## 4.1.1 DISCUSSÃO DE CORRELAÇÃO x CAUSALIDADE
+
+# Existe forte correlação positiva entre irradiância solar (TRANSIENTHORIZONTALIRRADIATION),
+# temperatura do módulo (TEMPERATUREMODULE) e potência ativa gerada. Porém, correlação não
+# implica causalidade direta em todos os cenários:
+# 1. Variável de confusão (terceira variável): a temperatura do módulo correlaciona-se
+#    positivamente com a potência porque ambas são impulsionadas pela irradiância solar ao
+#    longo do dia — na física fotovoltaica, calor excessivo reduz a eficiência (coeficiente
+#    térmico negativo).
+# 2. Coincidência temporal vs. causa raiz: a queda do inversor 1_7_3 antes de 20/10 e do
+#    1_4_2 a partir de 12/10 poderiam parecer efeito climático no dado agregado, mas as
+#    causas reais são sujidade (sanada em 20/10) e degradação pontual (iniciada em 12/10).
+#    Já os cortes de 11/10 e 25/10 ocorrem sob alta irradiância por curtailment de rede.
+
 #------------------------------------------------------------------------------------
 # 4.2 Dispersão Irradiância no Plano vs. Potência Ativa (Regimes Operacionais)
 #------------------------------------------------------------------------------------
@@ -771,6 +784,13 @@ plt.ylabel('Potência Ativa (kW)')
 plt.legend(title='Baixa Performance')
 plt.savefig('fase4_baixa_performance.png', dpi=150, bbox_inches='tight')
 #plt.show()
+
+# --- Diagnóstico dos Inversores com Baixa Performance e Eventos da Usina ---
+# - Curtailment (11/10 e 25/10): cortes simultâneos sob alta irradiância (restrição de rede).
+# - 2093517_1_2_1: queda recorrente nas manhãs por baixa resistência de isolamento (< 20 kOhm).
+# - 2093517_1_4_2: operou normal no início do mês; degradação/falha iniciada em 12/10.
+# - 2093517_1_7_3: sujidade acumulada, com recuperação imediata após limpeza em 20/10.
+# - 2093517_1_9_3: baixa performance sem relação com a temperatura (causa elétrica/string).
 
 #------------------------------------------------------------------------------------------
 # ## 4.3 Energia Diária × Irradiação Diária
@@ -1115,6 +1135,32 @@ for k in [1, 3, 5, 9, 15, 31]:
 df_curva_clf = pd.DataFrame(linhas_curva_clf)
 print("\nCurva de Otimização Treino (Original) vs. Teste (Classe 1):")
 print(df_curva_clf.round(2).to_string(index=False))
+
+# ## 6.3.1 Análise de Overfitting e Justificativa da Escolha
+
+#A comparação entre os resultados de treino e teste demonstra que a Árvore de Decisão
+#apresenta comportamento relativamente estável nas profundidades avaliadas.
+#Nas profundidades 2, 4, 6 e 8, o F1-score permanece praticamente constante, variando 
+#entre 0,80 e 0,82 no treino e entre 0,80 e 0,82 no teste. Isso indica que o aumento da 
+#complexidade até `max_depth=8` não provoca uma diferença relevante entre os conjuntos.
+#A partir de `max_depth=12`, observa-se um pequeno aumento da diferença entre treino e 
+#teste, com F1 de 0,84 no treino e 0,83 no teste. Na árvore sem limite de profundidade 
+#(`max_depth=None`), essa diferença aumenta para 0,01, com F1 de 0,85 no treino e 0,84 
+#no teste. Esses resultados indicam uma tendência inicial de sobreajuste, embora sem 
+#evidência de overfitting acentuado.
+#A configuração `max_depth=8` foi escolhida como compromisso entre desempenho e 
+#simplicidade. Embora profundidades maiores apresentem F1 ligeiramente superior no 
+#teste, o ganho é pequeno: apenas 0,01 em relação à profundidade 8 para `max_depth=12` 
+#e 0,02 para `max_depth=None`.
+#Assim, a profundidade 8 oferece desempenho competitivo, recall de 0,99 e menor 
+#complexidade estrutural, favorecendo a interpretabilidade das regras e sua utilização pela 
+#equipe de operação e manutenção.
+#No KNN, observa-se uma pequena diferença entre treino e teste em K=1 (F1 de 0,80 no treino 
+#e 0,78 no teste), indicando uma possível tendência de sobreajuste, embora não acentuada. 
+#O valor K=3 apresenta o maior F1-score de teste (0,79), enquanto K=5 alcança 0,77, 
+#mantendo recall de 0,99. Optou-se por K=5 como um compromisso entre desempenho e 
+#estabilidade da classificação, considerando que um número maior de vizinhos tende a 
+#reduzir a sensibilidade a ruídos locais.
 
 # ## 6.4 Comparação Final dos Modelos Candidatos no Conjunto de Teste
 #

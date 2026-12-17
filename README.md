@@ -120,10 +120,10 @@ Premissa operacional: o Método B considera que cada registro de potência repre
 
 ### 4.2 Diagnóstico de Performance e Inversores Críticos (Fase 4)
 * **Inversores com Maior Degradação e Falhas de Isolamento Identificadas:**
-  1. **`2093517_1_9_3` (Pior prejuízo financeiro — 2.974,41 kWh / R$ 1.487,20 perdidos | Disponibilidade: 89,83%):** Apresentou 358 intervalos críticos com desligamentos e quedas severas de potência sob alta irradiância, compatíveis com desarme intermitente ou falha de string/fusível.
-  2. **`2093517_1_4_2` (Pior PR mensal: 0,70 | 2.413,11 kWh / R$ 1.206,56 perdidos):** Operou em baixa performance em **1.849 intervalos** ao longo de praticamente todo o mês (inclusive em 25 intervalos apenas no dia 26/10), caracterizando degradação crônica contínua (sujidade severa, queda de tensão MPPT ou perda permanente de módulos).
-  3. **`2093517_1_7_3` (PR mensal: 0,75 | 981,18 kWh / R$ 490,59 perdidos):** Registrou 637 intervalos anômalos concentrados em períodos de maior exigência térmica.
-  4. **`2093517_1_2_1` (Falha de Isolamento CC — 652,43 kWh / R$ 326,21 perdidos | Disponibilidade: 96,92%):** Único inversor com queda de resistência de isolamento abaixo de 20 kΩ (**252 ocorrências** entre `05/10` e `27/10`, mínimo de **6,00 kΩ** e média de **10,81 kΩ**), permanecendo desconectado (`0,00 W`) nas primeiras horas da manhã (padrão típico de umidade/orvalho ou degradação de isolação em cabos CC).
+  1. **`2093517_1_2_1` (falha de isolamento CC — 652,43 kWh / R$ 326,21 perdidos | Disponibilidade: 96,92%): apresentou resistência de isolamento abaixo de 20 kΩ (252 ocorrências entre 05/10 e 27/10, mínimo de 6,00 kΩ e média de 10,81 kΩ), além de intervalos com potência zerada. O padrão exige investigação da isolação do circuito CC; a causa específica deve ser confirmada em campo.
+  2. **`2093517_1_4_2` (PR mensal: 0,70 | 2.413,11 kWh / R$ 1.206,56 perdidos): apresentou 1.849 intervalos de baixa performance. O início da ocorrência foi identificado em 12/10/2026; portanto, não deve ser descrito como degradação presente durante praticamente todo o mês. A persistência após essa data justifica investigação operacional, sem concluir uma causa física apenas pelo PR.
+  3. **`2093517_1_7_3` (PR mensal: 0,75 | 981,18 kWh / R$ 490,59 perdidos): apresentou 637 intervalos anômalos, associados á possível sujidade. Foi realizada provavelmente uma limpeza em 20/10/2026. A avaliação do efeito da intervenção deve comparar o PR antes e depois da possível limpeza e considerar irradiância, temperatura do módulo e condições meteorológicas. A comparação temporal, por si só, representa evidência de associação, não prova causalidade.
+  4. **`2093517_1_9_3` (maior prejuízo estimado — 2.974,41 kWh / R$ 1.487,20 perdidos | Disponibilidade: 89,83%): apresentou 358 intervalos críticos, com quedas abruptas de potência e desligamentos mesmo sob alta irradiância. O padrão é compatível com a hipótese de desarme intermitente ou falha de string/fusível, ainda dependente de confirmação em campo. Não se atribui a falha diretamente à temperatura.
 * **Evento Sistêmico na Usina:** O mapa de calor diário e a dispersão diária (`r = 0,990`) evidenciaram quedas simultâneas de `PR` em todos os 20 inversores em dias específicos (como `11/10` e `25/10`), caracterizando limitações externas de rede (*curtailment*).
 
 ![Matriz de Correlação de Pearson](<fase4_Matriz de Correlação de Pearson.png>)
@@ -135,6 +135,13 @@ Premissa operacional: o Método B considera que cada registro de potência repre
 ![Mapa de Calor do PR Diário por Inversor](fase4_mapa_de_Calor.png)
 
 ![Perfil Horário do PR dos 20 Inversores](fase4_pr_todos_20_cores.png)
+
+#### Correlação × Causalidade
+
+A análise da matriz de Pearson demonstra que **correlação estatística não implica causalidade direta**:
+
+1. **Variável de confusão (Temperatura × Potência):** Embora a temperatura do módulo apresente correlação positiva com a potência ativa nos dados agregados, o calor não *causa* maior geração — ambos aumentam simultaneamente porque dependem da **irradiância solar** (fisicamente, temperaturas elevadas reduzem a eficiência do painel).
+2. **Isolamento de causa raiz:** Quedas de geração observadas em dias quentes ou ensolarados não são causadas pelo clima quando analisadas por inversor; eventos como a sujidade no `1_7_3` (resolvida na limpeza de 20/10), a degradação no `1_4_2` (iniciada em 12/10) e o *curtailment* (11/10 e 25/10) exigem cruzamento temporal e operacional para não confundir coincidência estatística com causa física.
 
 ### 4.3 Quantificação de Energia e Receita Perdidas — Regressão (Fase 5)
 
@@ -180,6 +187,33 @@ Três inversores respondem por **48,2% (R$ 3.184,35)** de todo o prejuízo mensa
 | Baseline (Most Frequent) | 0,92 | 0,00 | 0,00 | 0,00 | 9.889 | 0 | 887 | 0 |
 | KNN (K=5, Padronizado) | 0,95 | 0,63 | 0,99 | 0,77 | 9.374 | 515 | 10 | 877 |
 | **Árvore de Decisão (max_depth=8)** | **0,97** | **0,71** | **0,99** | **0,82** | **9.524** | **365** | **10** | **877** |
+
+#### Análise de Overfitting e Justificativa da Profundidade Escolhida
+
+A análise da curva de otimização entre treino e teste mostra que a Árvore de Decisão mantém desempenho estável nas profundidades menores e intermediárias.
+
+| Profundidade | F1 Treino | F1 Teste | Diferença |
+| :---: | :---: | :---: | :---: |
+| 2 | 0,81 | 0,80 | 0,01 |
+| 4 | 0,80 | 0,81 | -0,01 |
+| 6 | 0,81 | 0,82 | -0,00 |
+| **8** | **0,82** | **0,82** | **-0,00** |
+| 12 | 0,84 | 0,83 | 0,01 |
+| Sem limite | 0,85 | 0,84 | 0,02 |
+
+Até `max_depth=8`, não há diferença relevante entre o desempenho de treino e teste, indicando boa capacidade de generalização. A partir de `max_depth=12`, começa a aparecer uma pequena vantagem do desempenho no treino, que aumenta na árvore sem limite de profundidade. Esse comportamento sugere uma tendência inicial de overfitting, ainda que de baixa magnitude.
+
+A configuração `max_depth=8` foi selecionada por oferecer um equilíbrio entre desempenho preditivo e complexidade. Seu F1-score de 0,82 no teste é próximo dos resultados obtidos pelas árvores mais profundas, que alcançaram 0,83 (`max_depth=12`) e 0,84 (`max_depth=None`).
+
+O ganho de desempenho das árvores mais complexas é relativamente pequeno diante do aumento da profundidade e da quantidade potencial de regras. Por isso, optou-se pela profundidade 8, que mantém recall de 0,99, boa precisão e maior simplicidade para interpretação operacional.
+
+Dessa forma, a escolha não foi baseada exclusivamente no maior F1-score, mas na relação entre desempenho no teste, estabilidade entre os conjuntos e interpretabilidade do modelo.
+
+### Análise Complementar — Escolha do K no KNN
+
+A análise dos valores de K demonstra que K=1 apresenta uma pequena diferença entre o F1-score de treino (0,80) e teste (0,78), sugerindo uma possível tendência de sobreajuste. Já K=3 alcança o maior F1-score no teste (0,79), enquanto K=5 apresenta F1-score de 0,77 e recall de 0,99.
+Embora K=3 tenha apresentado desempenho ligeiramente superior no teste, optou-se por K=5 como uma alternativa de equilíbrio entre desempenho e estabilidade da classificação. O uso de cinco vizinhos também reduz a sensibilidade a observações isoladas em comparação com K=1.
+
 
 #### Interpretabilidade do Modelo Campeão (Árvore de Decisão)
 
