@@ -885,6 +885,33 @@ figura.savefig('fase4_pr_todos_20_cores.png', dpi=150)
 abaixo_070 = dia_escolhido[dia_escolhido['pr_intervalo'] < 0.70]['INV_CURTO'].value_counts()
 print("Inversores com PR < 0.70 no dia 26/10:\n", abaixo_070)
 
+
+# Filtrando apenas o inversor 1_9_3 e momentos de alta irradiância (onde a falha importa)
+
+df_inv = df_sol[(df_sol["PSKEY"] == "2093517_1_9_3") & (df_sol["SLOPETRANSIENTIRRADIATION"] > 200)].copy()
+
+df_inv["Status"] = df_inv["baixa_performance"].map({0: "Normal", 1: "Crítico (Falha)"})
+
+plt.figure(figsize=(10, 6))
+
+sns.scatterplot(
+    data=df_inv,
+    x="TEMPPVMODULE",
+    y="potencia_ativa_kw",
+    hue="Status",
+    palette={"Normal": "#1f77b4", "Crítico (Falha)": "#d62728"},
+    alpha=0.5,
+    s=25
+)
+
+plt.title("Inversor 1_9_3: Temperatura do Módulo vs. Potência Ativa")
+plt.xlabel("Temperatura do Módulo (°C)")
+plt.ylabel("Potência Ativa (kW)")
+plt.grid(True, linestyle="--", alpha=0.4)
+plt.tight_layout()
+plt.savefig("fase4_evidencia_temperatura_1_9_3.png", dpi=150, bbox_inches="tight")
+#plt.show()
+
 #-----------------------------------------------------------------------------------------
 # ## 4.6 Diagnóstico de falhas de isolamento (< 20 kΩ) por inversor
 #-----------------------------------------------------------------------------------------
